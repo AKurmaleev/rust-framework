@@ -12,6 +12,7 @@ use laravel::http::client::Attachment;
 use laravel::http::middleware::{LimitBody, PreventRequestForgery, TrimStrings};
 use laravel::http::{HeaderValue, Json, Redirect, Request, Response, header};
 use laravel::http::{Middleware, Next};
+use laravel::lottery::Lottery;
 use laravel::routing::{Resource, Router};
 use laravel::session::{Identity, MemoryStore, Session, SessionStore, Write};
 use laravel::testing::MakesHttpRequests;
@@ -331,6 +332,56 @@ async fn sessions_can_be_kept_in_a_store_of_the_apps_own() {
         .assert_json(json!({ "name": "Taylor", "status": "Saved!" }));
 
     assert_eq!(store.writes.load(Ordering::SeqCst), 2);
+}
+
+/// A store whose cleanup never finishes.
+#[derive(Clone, Default)]
+struct StuckCleanup(MemoryStore);
+
+impl SessionStore for StuckCleanup {
+    async fn read(&self, id: &str, lifetime: Duration) -> laravel::Result<Option<String>> {
+        self.0.read(id, lifetime).await
+    }
+
+    async fn write(
+        &self,
+        id: &str,
+        payload: String,
+        lifetime: Duration,
+        identity: &Identity,
+        write: Write,
+    ) -> laravel::Result<()> {
+        self.0.write(id, payload, lifetime, identity, write).await
+    }
+
+    async fn destroy(&self, id: &str) -> laravel::Result<()> {
+        self.0.destroy(id).await
+    }
+
+    async fn collect_garbage(&self, _: Duration) -> laravel::Result<()> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn requests_dont_wait_for_expired_sessions_to_be_cleaned_up() {
+    let app = Application::configure()
+        .with_config(|config, _| {
+            configure(config, Driver::Custom("stuck".to_owned()));
+            config.session.lottery = Lottery::odds(1, 1);
+        })
+        .with_routing(|routing, _| {
+            routing.web(routes);
+        })
+        .with_services(|app| {
+            app.sessions()
+                .extend("stuck", |_| async { Ok(StuckCleanup::default()) });
+        })
+        .create();
+
+    tokio::time::timeout(Duration::from_secs(5), remember_taylor(&app))
+        .await
+        .expect("the request shouldn't wait for the cleanup");
 }
 
 struct SessionProvider(CountingStore);

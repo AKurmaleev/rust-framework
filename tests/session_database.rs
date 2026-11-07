@@ -423,11 +423,7 @@ async fn garbage_collection_deletes_only_expired_sessions() -> laravel::Result<(
 
     let mut expected = vec![kept, new];
     expected.sort();
-    assert_eq!(
-        rows(&app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        expected
-    );
-    Ok(())
+    assert_cleaned_up_to(&app, &expected).await
 }
 
 #[tokio::test]
@@ -441,11 +437,19 @@ async fn garbage_collection_follows_the_applications_lottery() -> laravel::Resul
     app.travel(Duration::from_secs(3 * 60 * 60));
     let new = app.post("/remember").json(json!({ "name": "New" })).await.text();
 
-    assert_eq!(
-        rows(&app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        [new]
-    );
-    Ok(())
+    assert_cleaned_up_to(&app, &[new]).await
+}
+
+/// Wait for the background cleanup to leave only the `expected` sessions.
+async fn assert_cleaned_up_to(app: &Application, expected: &[String]) -> laravel::Result<()> {
+    for _ in 0..500 {
+        if rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>() == expected {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!("expected only {expected:?}, found {:?}", rows(app).await?);
 }
 
 #[tokio::test]

@@ -106,13 +106,14 @@ pub trait SessionStore: Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Remove sessions idle longer than `lifetime`. [`StartSession`](super::StartSession) calls
-    /// it on the requests that the session config's lottery picks. The default does nothing,
-    /// for stores that expire data themselves.
+    /// Remove sessions idle longer than `lifetime`. On the requests that the session config's
+    /// lottery picks, [`StartSession`](super::StartSession) runs it as a
+    /// [background task](crate::task::background), so the request doesn't wait for it. The
+    /// default does nothing, for stores that expire data themselves.
     ///
     /// # Errors
     ///
-    /// Fails when the store can't be cleaned. The request carries on.
+    /// Fails when the store can't be cleaned. Laravel logs the error.
     fn collect_garbage(&self, lifetime: Duration) -> impl Future<Output = Result<()>> + Send {
         let _ = lifetime;
         async { Ok(()) }

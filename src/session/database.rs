@@ -28,7 +28,7 @@ pub(super) fn register(app: &mut Registrar) -> Result<()> {
         let (connection, table) = (connection.clone(), table.clone());
         async move {
             let database = app.resolve::<DatabaseManager>().await?;
-            Ok(Backend::Store(Box::new(DatabaseStore {
+            Ok(Backend::Store(Arc::new(DatabaseStore {
                 database,
                 connection,
                 table,

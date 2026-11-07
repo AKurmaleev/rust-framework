@@ -22,7 +22,7 @@ pub(super) fn register(app: &mut Registrar) {
         let (connection, prefix) = (connection.clone(), prefix.clone());
         async move {
             let redis = app.resolve::<RedisManager>().await?;
-            Ok(Backend::Store(Box::new(RedisStore {
+            Ok(Backend::Store(Arc::new(RedisStore {
                 redis,
                 connection,
                 prefix,

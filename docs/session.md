@@ -77,7 +77,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 If your users have UUIDs, create `user_id` with `table.uuid("user_id")` instead. Each row records the signed-in user's ID, IP address, and user agent as of the session's latest request, so you may use the table to show users the devices they're signed in on.
 
-The driver uses your default [database connection](database.md#configuration) and a table named `sessions`. To use another connection or table, set `SESSION_CONNECTION` or `SESSION_TABLE`. You don't need to schedule a cleanup, because Laravel deletes expired rows on 2 requests in 100.
+The driver uses your default [database connection](database.md#configuration) and a table named `sessions`. To use another connection or table, set `SESSION_CONNECTION` or `SESSION_TABLE`. You don't need to schedule a cleanup, because Laravel deletes expired rows in the background on 2 requests in 100.
 
 <a name="redis-sessions"></a>
 ### Redis sessions

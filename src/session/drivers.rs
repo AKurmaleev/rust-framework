@@ -55,7 +55,7 @@ impl Drivers {
             name.to_ascii_lowercase(),
             Arc::new(move |app| {
                 let store = factory(app);
-                Box::pin(async move { Ok(Backend::Store(Box::new(store.await?))) })
+                Box::pin(async move { Ok(Backend::Store(Arc::new(store.await?))) })
             }),
         );
         self
@@ -80,10 +80,10 @@ impl Drivers {
         match &config.session.driver {
             Driver::File => {
                 let directory = config.app.base_path.join(&config.session.files);
-                app.instance(Backend::Store(Box::new(FileStore::new(directory))));
+                app.instance(Backend::Store(Arc::new(FileStore::new(directory))));
             }
             Driver::Memory => {
-                app.instance(Backend::Store(Box::new(MemoryStore::default())));
+                app.instance(Backend::Store(Arc::new(MemoryStore::default())));
             }
             Driver::Cookie => {
                 app.instance(Backend::Cookie);

@@ -1,4 +1,5 @@
-use std::time::UNIX_EPOCH;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use http::{Method, header};
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,7 @@ pub struct StartSession;
 
 pub(super) enum Backend {
     Cookie,
-    Store(Box<dyn ErasedStore>),
+    Store(Arc<dyn ErasedStore>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,12 +138,6 @@ impl Backend {
                 let origin = if payload.is_some() { Write::Existing } else { Write::New };
                 let attributes = payload.map_or_else(Map::new, |payload| decode(&payload, encrypter));
 
-                if config.lottery.draw()
-                    && let Err(error) = store.collect_garbage(*config.lifetime).await
-                {
-                    tracing::warn!(%error, "cleaning up expired sessions failed");
-                }
-
                 Session::start(id, attributes, origin)
             }
             Self::Cookie => {
@@ -185,6 +180,11 @@ impl Backend {
                     && let Err(error) = store.destroy_others(user_id, &saved.id).await
                 {
                     tracing::warn!(%error, "destroying the user's other sessions failed");
+                }
+
+                // After the write, so a store that locks while it deletes doesn't hold up this session...
+                if config.session.lottery.draw() {
+                    collect_garbage(Arc::clone(store), lifetime);
                 }
 
                 Ok(saved.id)
@@ -271,6 +271,23 @@ fn unexpired(cookie: &str, now: u64) -> Option<CookiePayload> {
     serde_json::from_str::<CookiePayload>(cookie)
         .ok()
         .filter(|payload| payload.expires > now)
+}
+
+/// Remove expired sessions in the background, so the request that won the lottery doesn't wait
+/// while the store scans or deletes them.
+fn collect_garbage(store: Arc<dyn ErasedStore>, lifetime: Duration) {
+    let started = crate::task::background(async move {
+        if let Err(error) = store.collect_garbage(lifetime).await {
+            tracing::warn!(%error, "cleaning up expired sessions failed");
+        }
+
+        Ok(())
+    });
+
+    // The application is shutting down, so a later lottery cleans up instead...
+    if let Err(error) = started {
+        tracing::debug!(%error, "skipped cleaning up expired sessions");
+    }
 }
 
 fn id_or_new(id: Option<String>) -> Result<String> {
