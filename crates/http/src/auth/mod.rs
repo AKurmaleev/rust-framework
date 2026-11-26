@@ -18,10 +18,10 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use self::guard::ErasedRequestUser;
-pub use self::guard::{Auth, Authenticated, PendingAttempt, PendingLogin};
 #[doc(hidden)]
-pub use self::guard::{AuthCache, RequestUser};
+pub use self::guard::AuthCache;
+use self::guard::ErasedRequestUser;
+pub use self::guard::{Auth, Authenticated, PendingAttempt, PendingLogin, RequestUser};
 pub(crate) use self::middleware::redirect_guest;
 #[doc(hidden)]
 pub use self::middleware::unauthenticated;

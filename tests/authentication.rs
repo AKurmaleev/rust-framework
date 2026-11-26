@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use laravel::OrAbort;
 use laravel::auth::{
     self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, Passwords,
-    RedirectIfAuthenticated, RememberToken, RequestGuard, RequireVerifiedEmail, ResetPasswordEmail, UserProvider,
-    VerificationEmail,
+    RedirectIfAuthenticated, RememberToken, RequestGuard, RequestUser, RequireVerifiedEmail, ResetPasswordEmail,
+    UserProvider, VerificationEmail,
 };
 use laravel::axum::Extension;
 use laravel::axum::extract::FromRequestParts;
@@ -426,6 +426,27 @@ impl RequestGuard for EmailTokens {
     }
 }
 
+/// Authenticates a request whose `x-user` header is a user's email address, as a package's
+/// middleware might, without a request guard.
+struct UserHeader;
+
+impl laravel::http::Middleware for UserHeader {
+    async fn handle(
+        &self,
+        mut request: Request,
+        next: laravel::http::Next,
+    ) -> laravel::Result<laravel::http::Response> {
+        let users = laravel::resolve::<Users>().await?;
+        if let Some(email) = request.header("x-user")
+            && let Some(user) = users.find_for_login(email).await?
+        {
+            RequestUser::insert(request.extensions_mut(), user);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
 /// The challenge an OAuth resource server sends a request without a token.
 const CHALLENGE: &str =
     r#"Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp", scope="mcp""#;
@@ -537,6 +558,10 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .group(|route| {
                         route.get("/keyed", me);
                     });
+                route
+                    .get("/header", me)
+                    .middleware(AskForTheUser)
+                    .middleware(UserHeader);
                 route.any("/mcp", tool).middleware(Authenticate::via::<AccessTokens>());
                 route.post("/logout", logout);
                 route.post("/sessions/{email}", log_in_by_email);
@@ -1177,6 +1202,21 @@ async fn request_guards_give_handlers_what_they_learn_about_the_request() {
         .await
         .assert_ok()
         .assert_see("Hello, taylor@example.com, with mcp");
+}
+
+#[tokio::test]
+async fn middleware_can_authenticate_a_request_without_a_guard() {
+    let (app, _) = with_taylor().await;
+
+    app.get("/header")
+        .header("x-user", "taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    app.get("/header")
+        .header("accept", "application/json")
+        .await
+        .assert_unauthorized();
 }
 
 #[tokio::test]

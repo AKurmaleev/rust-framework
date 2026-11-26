@@ -20,6 +20,7 @@
 - [Stateless authentication](#request-guards)
     - [Sharing what the guard learns](#sharing-what-the-guard-learns)
     - [Rejecting requests](#rejecting-requests)
+    - [Authenticating in middleware](#authenticating-in-middleware)
 - [Testing](#testing)
 
 <a name="introduction"></a>
@@ -562,6 +563,25 @@ return Err(laravel::abort(403).with_header(
 ```
 
 To give either response a body of your own, return an error of your own type and [render it](errors.md).
+
+<a name="authenticating-in-middleware"></a>
+### Authenticating in middleware
+
+A request guard suits most applications. When a [middleware](middleware.md) authenticates requests itself, such as one from a package, it marks the request authenticated with `RequestUser::insert`. `Authenticated<User>`, `Auth<User>`, and `request.user()` then resolve to that user, and `Authenticate::via` doesn't run its guard for that user type:
+
+```rust
+use laravel::auth::RequestUser;
+
+impl Middleware for VerifyTokens {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        if let Some(user) = self.verify(&request).await? {
+            RequestUser::insert(request.extensions_mut(), user);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+```
 
 <a name="testing"></a>
 ## Testing
