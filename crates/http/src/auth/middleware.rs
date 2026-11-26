@@ -137,7 +137,7 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
         if request.extension::<RequestUser<G::User>>().is_none() {
             let guard = super::services(&request.parts().extensions)?.resolve::<G>().await?;
-            let Some(user) = guard.user(&request).await? else {
+            let Some(user) = guard.authenticate(&mut request).await? else {
                 return Err(guard.unauthenticated(&request));
             };
 

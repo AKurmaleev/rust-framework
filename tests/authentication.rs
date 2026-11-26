@@ -8,6 +8,7 @@ use laravel::auth::{
     RedirectIfAuthenticated, RememberToken, RequestGuard, RequireVerifiedEmail, ResetPasswordEmail, UserProvider,
     VerificationEmail,
 };
+use laravel::axum::Extension;
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::cache::{CacheManager, MemoryStore};
@@ -452,9 +453,27 @@ impl RequestGuard for AccessTokens {
         self.users.find_for_login(token).await
     }
 
+    async fn authenticate(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+        let user = self.user(request).await?;
+        if user.is_some() {
+            request.extensions_mut().insert(Scopes(vec!["mcp".to_owned()]));
+        }
+
+        Ok(user)
+    }
+
     fn unauthenticated(&self, _request: &Request) -> laravel::Error {
         laravel::abort(401).with_header(header::WWW_AUTHENTICATE, CHALLENGE)
     }
+}
+
+/// The scopes of the access token that authenticated the request.
+#[derive(Clone)]
+struct Scopes(Vec<String>);
+
+/// Greets the user and lists the scopes their token grants.
+async fn tool(user: Authenticated<User>, Extension(scopes): Extension<Scopes>) -> String {
+    format!("Hello, {}, with {}", user.email, scopes.0.join(" "))
 }
 
 fn app(users: &Arc<Users>) -> Application {
@@ -518,7 +537,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .group(|route| {
                         route.get("/keyed", me);
                     });
-                route.any("/mcp", me).middleware(Authenticate::via::<AccessTokens>());
+                route.any("/mcp", tool).middleware(Authenticate::via::<AccessTokens>());
                 route.post("/logout", logout);
                 route.post("/sessions/{email}", log_in_by_email);
                 route.post("/password", update_password).middleware(Authenticate);
@@ -1147,6 +1166,17 @@ async fn request_guards_choose_the_response_to_a_request_they_reject() {
         .assert_see("Hello, taylor@example.com");
     // A guard that keeps the default still sends a browser to log in...
     app.get("/keyed").await.assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
+async fn request_guards_give_handlers_what_they_learn_about_the_request() {
+    let (app, _) = with_taylor().await;
+
+    app.get("/mcp")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com, with mcp");
 }
 
 #[tokio::test]

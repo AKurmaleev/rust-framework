@@ -18,6 +18,7 @@
     - [Logging out other devices](#logging-out-other-devices)
 - [Changing a password](#changing-a-password)
 - [Stateless authentication](#request-guards)
+    - [Sharing what the guard learns](#sharing-what-the-guard-learns)
     - [Rejecting requests](#rejecting-requests)
 - [Testing](#testing)
 
@@ -495,6 +496,41 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> Json<User> {
 ```
 
 A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, and `update_password` return a server error on those routes.
+
+<a name="sharing-what-the-guard-learns"></a>
+### Sharing what the guard learns
+
+A guard often learns more than the user, such as the scopes of an access token. To give handlers those values without a second lookup, implement the guard's `authenticate` method. `Authenticate::via` calls it instead of `user`, with the request mutable, so the guard can add values to the request extensions:
+
+```rust
+#[derive(Clone)]
+pub struct Scopes(pub Vec<String>);
+
+impl RequestGuard for ApiTokens {
+    // ...
+
+    async fn authenticate(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+        let Some(token) = self.find_token(request).await? else {
+            return Ok(None);
+        };
+        request.extensions_mut().insert(Scopes(token.scopes));
+
+        Ok(Some(token.user))
+    }
+}
+```
+
+Handlers read the values with `request.extension::<Scopes>()`, Axum's `Extension<Scopes>` extractor, or an extractor of your own:
+
+```rust
+use laravel::axum::Extension;
+
+pub async fn orders(user: Authenticated<User>, Extension(scopes): Extension<Scopes>) -> String {
+    // ...
+}
+```
+
+By default, `authenticate` returns what `user` returns.
 
 <a name="rejecting-requests"></a>
 ### Rejecting requests
