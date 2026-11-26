@@ -745,7 +745,7 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
-Each test borrows a numbered copy of that database, such as `laravel_test_1`, that no other running test uses, so tests run in parallel. Laravel creates the copies on PostgreSQL and MySQL, so the database user needs permission to create databases.
+Each test borrows a numbered copy of that database, such as `laravel_test_1`, that no other running test uses, so tests run in parallel. Unit tests inside your `src` directory borrow their own copies, such as `laravel_test_unit_1`, and a [`seed_once`](#seeding-the-database) seeder adds its name to the copies it seeds. Laravel creates the copies on PostgreSQL and MySQL, so the database user needs permission to create databases.
 
 The copies stay between test runs, so your tests don't wait for the migrations every time. When you change your application's code, including a migration, Laravel rebuilds the copies from your migrations. Changing only your tests doesn't. To rebuild the copies anyway, such as after editing a file that a migration reads, touch a source file before you run your tests:
 
@@ -803,7 +803,7 @@ pub fn configure() -> ApplicationBuilder {
 }
 ```
 
-The seeder runs once for each copy of the test database, right after the migrations. Each test rolls back only its own changes, so every test starts with the seeded rows, including tests that count or list rows. Like the migrations, the seeder runs again when you change your application's code.
+The seeder runs once for each copy of the test database, right after the migrations. Laravel keeps these seeded copies apart from unseeded ones by adding the seeder's function name to their names. For example, `seed_once(crate::seeders::roles)` gives your tests `laravel_test_roles_1`, `laravel_test_roles_2`, and so on, and your default `database` seeder gives them `laravel_test_database_1`. Each test rolls back only its own changes, so every test starts with the seeded rows, including tests that count or list rows. Like the migrations, the seeder runs again when you change your application's code.
 
 A test may still call `seed` for the rows it adds on top. Seeders that already ran for the copy don't run again, so a test that seeds `users`, which calls `roles`, doesn't create the roles twice.
 

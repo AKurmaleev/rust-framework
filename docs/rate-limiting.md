@@ -237,7 +237,7 @@ use laravel::auth::Auth;
 use laravel::hash::Password;
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
-use laravel::validation::ValidRequest;
+use laravel::validation::{ValidRequest, invalid};
 
 #[laravel::input]
 #[validate(anyone)]
@@ -253,7 +253,12 @@ pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
 
     let key = format!("login:{}|{}", login.email.to_lowercase(), login.request().ip());
 
-    rate_limit::check(&key, limit).await??;
+    if let Err(throttled) = rate_limit::check(&key, limit).await? {
+        let seconds = throttled.retry_after().as_secs().max(1);
+        let message = format!("Too many login attempts. Please try again in {seconds} seconds.");
+
+        invalid!(email => message);
+    }
 
     if let Err(error) = auth.attempt(&login.email, &login.password).await {
         rate_limit::hit(&key, limit).await?;
@@ -265,6 +270,8 @@ pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
     Ok(Redirect::intended(dashboard::show, ()))
 }
 ```
+
+When `check` reports that the limit is reached, the handler fails with a [validation error](validation.md#adding-errors-after-validation) instead of propagating `TooManyAttempts` with `??`. Propagating it would replace the login form with a `429` error page. With the validation error, Laravel redirects the user back to the form with "Too many login attempts. Please try again in 12 seconds." on the `email` field, where a wrong password's message also appears, and an API client gets a `422` JSON response.
 
 The handler extracts [`ValidRequest`](validation.md#reading-the-request-with-the-input) instead of `Valid` so it has access to both the validated `Login` fields and the client's IP address on the underlying request.
 

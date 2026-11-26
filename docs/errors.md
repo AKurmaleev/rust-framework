@@ -342,15 +342,22 @@ HTML error pages display the status code and reason phrase, such as `"404 Not Fo
 To customize your error pages, create a [view](views.md) named after the status code, such as `resources/views/errors/404.html`. You may also create fallback views at `errors/4xx.html` and `errors/5xx.html` for any status without a dedicated view. Each view receives `status` and `message`:
 
 ```html
-{% extends "layouts.app" %}
-
-{% block content %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{{ status }} {{ message }}</title>
+</head>
+<body>
     <h1>{{ status }}</h1>
     <p>{{ message }}</p>
-{% endblock %}
+</body>
+</html>
 ```
 
-If your application uses [Inertia](inertia.md), you may render errors with a frontend page component instead. Return the component's name from your `HandleInertiaRequests` middleware's `error_page` method. The component receives an `error` prop holding `status` and `message`, along with your shared props. New applications include an `Error` page component you can customize:
+Some errors happen before the request reaches the `web` middleware group, so their pages render without a session. For example, a `PATCH` request to a route that only accepts `GET` gets a `405`, and an upload over the [body size limit](middleware.md#body-size) gets a `413`. The error pages for a host your application doesn't [trust](middleware.md#trusting-hosts), and for an unknown URL when your application has no [fallback route](routing.md#fallback-routes), have no session either. If an error view, or a layout it extends such as `layouts.app`, calls `session()`, `csrf_field()`, or `csrf_token()`, that view fails to render for these errors, and Laravel shows its built-in page instead. So give your error views a layout that doesn't read the session, or no layout at all, as in the example above.
+
+If your application uses [Inertia](inertia.md), you may render errors with a frontend page component instead. Return the component's name from your `HandleInertiaRequests` middleware's `error_page` method. The component receives an `error` prop holding `status` and `message`, along with your shared props. New applications include an `Error` page component you can customize, and their `HandleInertiaRequests` middleware already returns it:
 
 ```rust
 use laravel::inertia;
@@ -361,6 +368,8 @@ impl inertia::Middleware for HandleInertiaRequests {
     }
 }
 ```
+
+On every route that runs `HandleInertiaRequests`, which new applications add to the `web` middleware group, this component replaces your `errors/*.html` views, including on routes that render views rather than Inertia pages. If you'd rather render errors with your views, delete the `error_page` method from `src/http/middleware/handle_inertia_requests.rs`. Errors that happen before the `web` middleware group runs, such as a `405`, never reach the component. Those errors render your error views even when `error_page` is set, or the built-in page when you have no views.
 
 To learn more about setting titles and other metadata on error pages, check out the head metadata guide's section on [error pages](head.md#error-pages).
 

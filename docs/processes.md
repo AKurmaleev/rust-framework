@@ -402,6 +402,10 @@ let processes = process::fake()
     });
 ```
 
+A [shell command](#shell-commands) matches by its script, without the `sh -c` that runs it. For example, fake `Process::shell("cat storage/logs/*.log | grep -c ERROR")` with a pattern such as `"cat *.log | grep *"`. A pattern such as `"sh -c *"` never matches it.
+
+A command that matches none of your patterns still succeeds with empty output. So when a pattern doesn't match, such as a faked timeout written as `"sh -c *"`, your code gets a successful result instead of the timeout, and a test of the failure path may pass for the wrong reason. To fail any command your patterns don't match, [prevent stray processes](#preventing-stray-processes).
+
 Once a `process::sequence` runs out of results, any additional matching command returns an error. When your code streams output with `on_output` or `chunks`, Laravel delivers faked output one line at a time.
 
 <a name="faking-failures"></a>
