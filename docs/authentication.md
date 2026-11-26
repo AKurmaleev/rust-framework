@@ -18,6 +18,7 @@
     - [Logging out other devices](#logging-out-other-devices)
 - [Changing a password](#changing-a-password)
 - [Stateless authentication](#request-guards)
+    - [Rejecting requests](#rejecting-requests)
 - [Testing](#testing)
 
 <a name="introduction"></a>
@@ -494,6 +495,37 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> Json<User> {
 ```
 
 A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, and `update_password` return a server error on those routes.
+
+<a name="rejecting-requests"></a>
+### Rejecting requests
+
+To choose the response a guard gives a request it doesn't authenticate, implement the guard's `unauthenticated` method and return an [error](errors.md). Only the default error sends a browser to the login page, so a guard that returns another error never redirects. An OAuth resource server, for example, tells clients where to get a token with a `WWW-Authenticate` challenge, and API clients may not send `Accept: application/json`:
+
+```rust
+use laravel::http::header;
+
+impl RequestGuard for ApiTokens {
+    // ...
+
+    fn unauthenticated(&self, _request: &Request) -> laravel::Error {
+        laravel::abort(401).with_header(
+            header::WWW_AUTHENTICATE,
+            r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#,
+        )
+    }
+}
+```
+
+The guard's `user` method can also reject a request it recognizes but won't let through, by returning an error. Return a `403` for a token that lacks a scope the route needs:
+
+```rust
+return Err(laravel::abort(403).with_header(
+    header::WWW_AUTHENTICATE,
+    r#"Bearer error="insufficient_scope", scope="orders:read""#,
+));
+```
+
+To give either response a body of your own, return an error of your own type and [render it](errors.md).
 
 <a name="testing"></a>
 ## Testing

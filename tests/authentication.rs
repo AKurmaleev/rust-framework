@@ -15,7 +15,7 @@ use laravel::container::Inject;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{self, Password, PasswordHash};
-use laravel::http::NoContent;
+use laravel::http::{NoContent, header};
 use laravel::mail::{self, Address};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -425,6 +425,38 @@ impl RequestGuard for EmailTokens {
     }
 }
 
+/// The challenge an OAuth resource server sends a request without a token.
+const CHALLENGE: &str =
+    r#"Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp", scope="mcp""#;
+
+/// Authenticates a request as an OAuth resource server does: a request without a valid token
+/// gets a challenge instead of the login page, and a token without the `mcp` scope gets a `403`.
+struct AccessTokens {
+    users: Arc<Users>,
+}
+
+impl RequestGuard for AccessTokens {
+    type User = User;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+        let Some(token) = request.bearer_token() else {
+            return Ok(None);
+        };
+        if token == "no-scopes" {
+            return Err(laravel::abort(403).with_header(
+                header::WWW_AUTHENTICATE,
+                r#"Bearer error="insufficient_scope", scope="mcp""#,
+            ));
+        }
+
+        self.users.find_for_login(token).await
+    }
+
+    fn unauthenticated(&self, _request: &Request) -> laravel::Error {
+        laravel::abort(401).with_header(header::WWW_AUTHENTICATE, CHALLENGE)
+    }
+}
+
 fn app(users: &Arc<Users>) -> Application {
     configure(users).create()
 }
@@ -438,6 +470,11 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
             app.instance_as(users);
             app.singleton(|app| async move {
                 Ok(EmailTokens {
+                    users: app.resolve::<Users>().await?,
+                })
+            });
+            app.singleton(|app| async move {
+                Ok(AccessTokens {
                     users: app.resolve::<Users>().await?,
                 })
             });
@@ -481,6 +518,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .group(|route| {
                         route.get("/keyed", me);
                     });
+                route.any("/mcp", me).middleware(Authenticate::via::<AccessTokens>());
                 route.post("/logout", logout);
                 route.post("/sessions/{email}", log_in_by_email);
                 route.post("/password", update_password).middleware(Authenticate);
@@ -1078,6 +1116,37 @@ async fn request_guards_authenticate_routes_without_a_session() {
         .await
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
+}
+
+#[tokio::test]
+async fn request_guards_choose_the_response_to_a_request_they_reject() {
+    let (app, _) = with_taylor().await;
+
+    // A browser request without a token gets the guard's challenge, not the login page...
+    app.get("/mcp")
+        .await
+        .assert_unauthorized()
+        .assert_header("www-authenticate", CHALLENGE);
+    app.post("/mcp")
+        .header("sec-fetch-site", "same-origin")
+        .header("authorization", "Bearer nobody@example.com")
+        .await
+        .assert_unauthorized()
+        .assert_header("www-authenticate", CHALLENGE);
+    app.post("/mcp")
+        .header("sec-fetch-site", "same-origin")
+        .header("authorization", "Bearer no-scopes")
+        .await
+        .assert_forbidden()
+        .assert_header("www-authenticate", r#"Bearer error="insufficient_scope", scope="mcp""#);
+    app.post("/mcp")
+        .header("sec-fetch-site", "same-origin")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    // A guard that keeps the default still sends a browser to log in...
+    app.get("/keyed").await.assert_redirect_to("http://localhost/login");
 }
 
 #[tokio::test]

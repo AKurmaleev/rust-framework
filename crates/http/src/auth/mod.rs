@@ -497,6 +497,50 @@ pub trait RequestGuard: Send + Sync + 'static {
     ///
     /// Fails when the user can't be looked up, such as when the database is down.
     fn user(&self, request: &Request) -> impl Future<Output = Result<Option<Self::User>>> + Send;
+
+    /// The error that rejects a request this guard doesn't authenticate. By default, it's the
+    /// error that [`Authenticate`] rejects a guest with, so a browser goes to the login page and a
+    /// request that expects JSON gets a `401`.
+    ///
+    /// Return another error to choose the response yourself. Only the default error leads to the
+    /// login page, so any other error renders with its own status and headers, such as a `401`
+    /// with a `WWW-Authenticate` challenge that tells an OAuth client where to get a token:
+    ///
+    /// ```no_run
+    /// # use laravel::auth::{Authenticatable, RequestGuard};
+    /// # #[derive(Clone)] struct User;
+    /// # impl Authenticatable for User {
+    /// #     type Id = u64;
+    /// #     fn auth_id(&self) -> u64 { 1 }
+    /// #     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+    /// #     fn remember_token(&self) -> Option<&str> { None }
+    /// # }
+    /// # struct AccessTokens;
+    /// use laravel::http::{Request, header};
+    ///
+    /// impl RequestGuard for AccessTokens {
+    ///     type User = User;
+    ///
+    ///     async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    ///         // ...
+    /// #       Ok(None)
+    ///     }
+    ///
+    ///     fn unauthenticated(&self, _request: &Request) -> laravel::Error {
+    ///         laravel::abort(401).with_header(
+    ///             header::WWW_AUTHENTICATE,
+    ///             r#"Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource""#,
+    ///         )
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// To give the response a body of your own, return an error of your own type and
+    /// [render](crate::errors::Errors::render) it.
+    fn unauthenticated(&self, request: &Request) -> crate::error::Error {
+        let _ = request;
+        unauthenticated()
+    }
 }
 
 /// The application's session guard and its pages, which
