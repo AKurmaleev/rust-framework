@@ -23,7 +23,6 @@ database-postgres = ["database", "sqlx/postgres"]
 database-sqlite = ["database", "sqlx/sqlite"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
-schemars = ["dep:schemars"]
 
 [dependencies]
 aes.workspace = true
@@ -56,7 +55,6 @@ opentelemetry_sdk = { workspace = true, optional = true }
 pluralizer.workspace = true
 regex.workspace = true
 rustls.workspace = true
-schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

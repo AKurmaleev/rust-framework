@@ -567,31 +567,14 @@ The startup error names your provider so developers can immediately identify the
 <a name="reading-routes-and-rules"></a>
 ## Reading routes and rules
 
-A package that describes an application, such as an API documentation generator, can read its routes and the rules of its input types. `Application::routes` lists every route with its middleware group and the paths it matches, and `handled_by` finds the routes of one handler:
-
-```rust
-use laravel::Application;
-use laravel::routing::Group;
-
-fn api_paths(app: &Application) -> Vec<String> {
-    app.routes()
-        .iter()
-        .filter(|route| route.group == Some(Group::Api))
-        .flat_map(|route| route.paths.clone())
-        .collect()
-}
-```
-
-An optional parameter adds a path, so `/posts/{page?}` matches `/posts/{page}` and `/posts`.
-
-A handler or command reads the same table with `laravel::routing::routes()`, so a package can serve what it builds from the routes:
+A package that describes an application, such as an API documentation generator, can read its routes and the rules of its input types. `Application::routes` lists every route, and `handled_by` finds the routes of one handler. A handler or command reads the same table with `laravel::routing::routes()`, so a package can serve what it builds from the routes:
 
 ```rust
 use laravel::http::Json;
 use laravel::routing::routes;
 
-pub async fn api_paths() -> Json<Vec<String>> {
-    Json(routes().iter().flat_map(|route| route.paths.clone()).collect())
+pub async fn api_uris() -> Json<Vec<String>> {
+    Json(routes().iter().map(|route| route.uri.clone()).collect())
 }
 ```
 
@@ -614,8 +597,6 @@ for field in NewUser::declared_rules().fields() {
     }
 }
 ```
-
-A package that builds JSON Schemas with `schemars` can enable Laravel's `schemars` feature, which implements `JsonSchema` for the framework's input types, such as `laravel::hash::Password`.
 
 <a name="testing-packages"></a>
 ## Testing packages

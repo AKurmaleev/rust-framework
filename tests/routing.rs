@@ -1406,12 +1406,12 @@ async fn about() -> &'static str {
 
 #[tokio::test]
 async fn a_handler_reads_the_routes_while_handling_a_request() {
-    use laravel::routing::{Group, routes};
+    use laravel::routing::routes;
 
     async fn endpoints() -> String {
         routes()
             .iter()
-            .filter(|route| route.group == Some(Group::Api))
+            .filter(|route| route.uri.starts_with("/api/"))
             .map(|route| route.uri.clone())
             .collect::<Vec<_>>()
             .join(" ")
@@ -1434,44 +1434,4 @@ async fn a_handler_reads_the_routes_while_handling_a_request() {
 
     response.assert_ok();
     assert_eq!(response.text(), "/api/posts /api/endpoints");
-}
-
-#[test]
-fn the_route_table_describes_each_routes_group_and_paths() {
-    use laravel::routing::Group;
-
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
-        .with_routing(|routing, _| {
-            routing.web(|route| {
-                route.get("/about", about);
-            });
-            routing.api(|route| {
-                route.get("/posts/{page?}", list_posts);
-            });
-            routing.routes(|route| {
-                route.get("/files/{*path}", about);
-            });
-        })
-        .create();
-
-    let posts: Vec<_> = app.routes().handled_by(list_posts).collect();
-    let [posts] = posts.as_slice() else {
-        panic!("`list_posts` handles one route");
-    };
-    assert_eq!(posts.group, Some(Group::Api));
-    assert_eq!(posts.paths, ["/api/posts/{page}", "/api/posts"]);
-
-    let groups: Vec<_> = app
-        .routes()
-        .handled_by(about)
-        .map(|route| (route.group, route.paths.clone()))
-        .collect();
-    assert_eq!(
-        groups,
-        [
-            (Some(Group::Web), vec!["/about".to_owned()]),
-            (None, vec!["/files/{*path}".to_owned()]),
-        ]
-    );
 }
