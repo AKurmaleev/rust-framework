@@ -10,6 +10,23 @@ fn app(rounds: &str) -> Application {
         .create()
 }
 
+#[cfg(feature = "schemars")]
+#[test]
+fn a_password_describes_itself_as_a_password_string() {
+    #[derive(schemars::JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is read")]
+    struct Login {
+        password: laravel::hash::Password,
+    }
+
+    let schema = schemars::schema_for!(Login).to_value();
+
+    assert_eq!(
+        schema["properties"]["password"],
+        serde_json::json!({ "type": "string", "format": "password" })
+    );
+}
+
 #[tokio::test]
 async fn passwords_hash_as_2y_with_the_configured_rounds_and_check() {
     app("5")

@@ -103,6 +103,8 @@ ses = ["laravel_queue/ses", "laravel_notifications/ses"]
 search = ["dep:laravel_search", "database", "laravel-rust-model-macros/search"]
 ## Export traces to OpenTelemetry over OTLP, configured by the standard `OTEL_*` variables.
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "laravel_core/opentelemetry", "laravel_client/opentelemetry", "laravel_http/opentelemetry", "laravel_queue/opentelemetry"]
+## `schemars::JsonSchema` for the framework's input types, such as `laravel::hash::Password`, for API documentation generators.
+schemars = ["laravel_core/schemars"]
 
 [dependencies]
 laravel_feature.workspace = true
@@ -196,6 +198,7 @@ md-5.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
 rstest.workspace = true
+schemars = { workspace = true, features = ["derive"] }
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
@@ -310,6 +313,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "multipart", "stream"] }
 rstest = { version = "0.26", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+schemars = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 serde_urlencoded = "0.7"

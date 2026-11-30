@@ -584,6 +584,17 @@ fn api_paths(app: &Application) -> Vec<String> {
 
 An optional parameter adds a path, so `/posts/{page?}` matches `/posts/{page}` and `/posts`.
 
+A handler or command reads the same table with `laravel::routing::routes()`, so a package can serve what it builds from the routes:
+
+```rust
+use laravel::http::Json;
+use laravel::routing::routes;
+
+pub async fn api_paths() -> Json<Vec<String>> {
+    Json(routes().iter().flat_map(|route| route.paths.clone()).collect())
+}
+```
+
 An input type's `declared_rules` lists its fields in declaration order. Each rule has the `name` of the constructor that builds it and its arguments as JSON `parameters`, and a field that holds another input, or a list of them, has a `schema`:
 
 ```rust
@@ -603,6 +614,8 @@ for field in NewUser::declared_rules().fields() {
     }
 }
 ```
+
+A package that builds JSON Schemas with `schemars` can enable Laravel's `schemars` feature, which implements `JsonSchema` for the framework's input types, such as `laravel::hash::Password`.
 
 <a name="testing-packages"></a>
 ## Testing packages

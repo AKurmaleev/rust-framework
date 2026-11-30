@@ -23,7 +23,7 @@ use super::model::__Parameter;
 use super::pattern::{Placeholder, Segment, encode_text};
 use super::router::{ANY, Route, ScopedBindings, Target, method_filter};
 use super::url::{Params, encode_path, encode_segment};
-use crate::context::Context;
+use crate::context::{Context, Internals};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
@@ -175,11 +175,54 @@ pub struct RouteInfo {
 }
 
 /// The application's routes, including fallbacks, from
-/// [`Application::routes`](crate::foundation::Application::routes).
+/// [`Application::routes`](crate::foundation::Application::routes), or from [`routes`] while
+/// the application handles a request or runs a command.
 #[derive(Debug, Default)]
 pub struct RouteTable {
     routes: Vec<RouteInfo>,
     handlers: HashMap<HandlerId, Vec<usize>>,
+}
+
+/// The current application's [`RouteTable`], from [`routes`].
+pub struct Routes(Context);
+
+impl std::ops::Deref for Routes {
+    type Target = RouteTable;
+
+    fn deref(&self) -> &RouteTable {
+        self.0.part()
+    }
+}
+
+impl std::fmt::Debug for Routes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        RouteTable::fmt(self, formatter)
+    }
+}
+
+/// The current application's routes, for a handler or command that describes them, such as one
+/// that lists the API's endpoints.
+///
+/// ```
+/// use laravel::routing::{Group, routes};
+///
+/// async fn endpoints() -> String {
+///     routes()
+///         .iter()
+///         .filter(|route| route.group == Some(Group::Api))
+///         .map(|route| route.uri.clone())
+///         .collect::<Vec<_>>()
+///         .join("\n")
+/// }
+/// ```
+///
+/// # Panics
+///
+/// Panics outside an application [`Context`], such as in a task spawned with `tokio::spawn`.
+#[track_caller]
+#[must_use]
+pub fn routes() -> Routes {
+    Routes(Context::expect("laravel::routing::routes()"))
 }
 
 impl RouteTable {

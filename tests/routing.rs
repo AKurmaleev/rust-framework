@@ -1404,6 +1404,38 @@ async fn about() -> &'static str {
     "about"
 }
 
+#[tokio::test]
+async fn a_handler_reads_the_routes_while_handling_a_request() {
+    use laravel::routing::{Group, routes};
+
+    async fn endpoints() -> String {
+        routes()
+            .iter()
+            .filter(|route| route.group == Some(Group::Api))
+            .map(|route| route.uri.clone())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/about", about);
+            });
+            routing.api(|route| {
+                route.get("/posts", list_posts);
+                route.get("/endpoints", endpoints);
+            });
+        })
+        .create();
+
+    let response = app.get("/api/endpoints").await;
+
+    response.assert_ok();
+    assert_eq!(response.text(), "/api/posts /api/endpoints");
+}
+
 #[test]
 fn the_route_table_describes_each_routes_group_and_paths() {
     use laravel::routing::Group;
