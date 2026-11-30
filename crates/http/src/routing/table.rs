@@ -29,10 +29,12 @@ use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
 use crate::http::{MiddlewareConfig, MiddlewareGroup};
 
-/// The middleware group a route file's routes belong to.
+/// The middleware group a route file's routes belong to, from [`RouteInfo::group`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
+    /// Routes registered with [`Routing::web`](super::Routing::web).
     Web,
+    /// Routes registered with [`Routing::api`](super::Routing::api).
     Api,
 }
 
@@ -159,6 +161,12 @@ pub struct RouteInfo {
     pub handler: String,
     /// The type names of the route's middleware, outermost first.
     pub middleware: Vec<String>,
+    /// The middleware group the route runs in: [`Group::Web`] for a route registered with
+    /// [`Routing::web`](super::Routing::web), [`Group::Api`] with
+    /// [`Routing::api`](super::Routing::api), and `None` with
+    /// [`Routing::routes`](super::Routing::routes).
+    #[serde(skip)]
+    pub group: Option<Group>,
 }
 
 /// The application's routes, including fallbacks, from
@@ -260,6 +268,7 @@ impl RouteTable {
                 .chain(route.middleware.names())
                 .map(str::to_owned)
                 .collect(),
+            group: route.group,
         };
 
         if let Some(handler) = route.target.handler() {

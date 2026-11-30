@@ -1406,12 +1406,12 @@ async fn about() -> &'static str {
 
 #[tokio::test]
 async fn a_handler_reads_the_routes_while_handling_a_request() {
-    use laravel::routing::routes;
+    use laravel::routing::{Group, routes};
 
     async fn endpoints() -> String {
         routes()
             .iter()
-            .filter(|route| route.uri.starts_with("/api/"))
+            .filter(|route| route.group == Some(Group::Api))
             .map(|route| route.uri.clone())
             .collect::<Vec<_>>()
             .join(" ")
@@ -1422,10 +1422,14 @@ async fn a_handler_reads_the_routes_while_handling_a_request() {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/about", about);
+                route.get("/api/legacy", about);
             });
             routing.api(|route| {
                 route.get("/posts", list_posts);
                 route.get("/endpoints", endpoints);
+            });
+            routing.routes(|route| {
+                route.get("/api/raw", about);
             });
         })
         .create();

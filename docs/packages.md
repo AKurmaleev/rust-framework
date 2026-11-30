@@ -567,14 +567,20 @@ The startup error names your provider so developers can immediately identify the
 <a name="reading-routes-and-rules"></a>
 ## Reading routes and rules
 
-A package that describes an application, such as an API documentation generator, can read its routes and the rules of its input types. `Application::routes` lists every route, and `handled_by` finds the routes of one handler. A handler or command reads the same table with `laravel::routing::routes()`, so a package can serve what it builds from the routes:
+A package that describes an application, such as an API documentation generator, can read its routes and the rules of its input types. `Application::routes` lists every route with the middleware group it runs in, and `handled_by` finds the routes of one handler. A handler or command reads the same table with `laravel::routing::routes()`, so a package can serve what it builds from the routes:
 
 ```rust
 use laravel::http::Json;
-use laravel::routing::routes;
+use laravel::routing::{Group, routes};
 
 pub async fn api_uris() -> Json<Vec<String>> {
-    Json(routes().iter().map(|route| route.uri.clone()).collect())
+    Json(
+        routes()
+            .iter()
+            .filter(|route| route.group == Some(Group::Api))
+            .map(|route| route.uri.clone())
+            .collect(),
+    )
 }
 ```
 
