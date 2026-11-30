@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize, Validate)]
 #[validate(anyone)]
-#[expect(dead_code, reason = "the tests read only the declared rules")]
 struct Address {
     #[validate(required, max_length(100))]
     city: String,
@@ -12,7 +11,6 @@ struct Address {
 
 #[derive(Deserialize, Validate)]
 #[validate(anyone)]
-#[expect(dead_code, reason = "the tests read only the declared rules")]
 struct Order {
     #[validate(required, one_of("ship", "pickup"))]
     delivery: String,
