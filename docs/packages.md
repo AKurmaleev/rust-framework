@@ -20,6 +20,7 @@
 - [Errors](#errors)
 - [Logging](#logging)
 - [Checks at boot](#checks-at-boot)
+- [Reading routes and rules](#reading-routes-and-rules)
 - [Testing packages](#testing-packages)
 
 <a name="introduction"></a>
@@ -562,6 +563,46 @@ async fn boot(&self, app: &Container) -> laravel::Result<()> {
 ```
 
 The startup error names your provider so developers can immediately identify the failing package. Reserve `boot` for startup checks like this; keep registrations in `register` and service initialization in service factories.
+
+<a name="reading-routes-and-rules"></a>
+## Reading routes and rules
+
+A package that describes an application, such as an API documentation generator, can read its routes and the rules of its input types. `Application::routes` lists every route with its middleware group and the paths it matches, and `handled_by` finds the routes of one handler:
+
+```rust
+use laravel::Application;
+use laravel::routing::Group;
+
+fn api_paths(app: &Application) -> Vec<String> {
+    app.routes()
+        .iter()
+        .filter(|route| route.group == Some(Group::Api))
+        .flat_map(|route| route.paths.clone())
+        .collect()
+}
+```
+
+An optional parameter adds a path, so `/posts/{page?}` matches `/posts/{page}` and `/posts`.
+
+An input type's `declared_rules` lists its fields in declaration order. Each rule has the `name` of the constructor that builds it and its arguments as JSON `parameters`, and a field that holds another input, or a list of them, has a `schema`:
+
+```rust
+use laravel::validation::{Schema, Validate};
+
+for field in NewUser::declared_rules().fields() {
+    for rule in field.rules() {
+        match (rule.name(), rule.parameters().as_slice()) {
+            ("max_length", [max]) => println!("{} has at most {max} characters", field.name()),
+            ("required", []) => println!("{} is required", field.name()),
+            _ => {}
+        }
+    }
+
+    if let Some(Schema::Object(nested)) = field.schema() {
+        // Walk `nested.fields()` the same way...
+    }
+}
+```
 
 <a name="testing-packages"></a>
 ## Testing packages

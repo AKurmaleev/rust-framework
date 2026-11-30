@@ -1395,3 +1395,51 @@ mod scoped_custom_key_ancestors {
         Ok(())
     }
 }
+
+async fn list_posts() -> &'static str {
+    "posts"
+}
+
+async fn about() -> &'static str {
+    "about"
+}
+
+#[test]
+fn the_route_table_describes_each_routes_group_and_paths() {
+    use laravel::routing::Group;
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/about", about);
+            });
+            routing.api(|route| {
+                route.get("/posts/{page?}", list_posts);
+            });
+            routing.routes(|route| {
+                route.get("/files/{*path}", about);
+            });
+        })
+        .create();
+
+    let posts: Vec<_> = app.routes().handled_by(list_posts).collect();
+    let [posts] = posts.as_slice() else {
+        panic!("`list_posts` handles one route");
+    };
+    assert_eq!(posts.group, Some(Group::Api));
+    assert_eq!(posts.paths, ["/api/posts/{page}", "/api/posts"]);
+
+    let groups: Vec<_> = app
+        .routes()
+        .handled_by(about)
+        .map(|route| (route.group, route.paths.clone()))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (Some(Group::Web), vec!["/about".to_owned()]),
+            (None, vec!["/files/{*path}".to_owned()]),
+        ]
+    );
+}

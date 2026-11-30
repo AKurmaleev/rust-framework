@@ -54,8 +54,10 @@ pub use rules::{Rule, RuleValue};
 mod rule_error;
 pub use rule_error::RuleError;
 
-#[doc(hidden)]
+/// The shape of a value that validation walks into: an object with its own rules, or a list, map,
+/// or nullable wrapper around one. [`FieldRules::schema`] returns it.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Schema {
     /// A struct with named fields and their validation rules.
     Object(Rules),
@@ -638,6 +640,55 @@ impl Definition {
 #[derive(Debug, Default)]
 pub struct Rules(IndexMap<String, Definition>);
 
+/// One field of a [`Rules`], from [`Rules::fields`].
+#[derive(Clone, Copy, Debug)]
+pub struct FieldRules<'a> {
+    name: &'a str,
+    definition: &'a Definition,
+}
+
+impl<'a> FieldRules<'a> {
+    /// The field's name as the rules declare it, which may be a dotted path such as
+    /// `address.city`.
+    #[must_use]
+    pub const fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// The field's rules, in the order they run.
+    #[must_use]
+    pub fn rules(&self) -> &'a [Rule] {
+        &self.definition.rules
+    }
+
+    /// Whether the field accepts `null`, as [`Rules::nullable`] and an `Option` field allow.
+    #[must_use]
+    pub const fn is_nullable(&self) -> bool {
+        self.definition.nullable
+    }
+
+    /// Whether the field's rules run only when the input has the field, as with
+    /// [`Rules::sometimes`] and a `Sometimes` field.
+    #[must_use]
+    pub const fn is_sometimes(&self) -> bool {
+        self.definition.sometimes
+    }
+
+    /// The other names the field's value may arrive under, from [`Rules::alias`].
+    #[must_use]
+    pub fn aliases(&self) -> &'a [String] {
+        &self.definition.aliases
+    }
+
+    /// The schema of the field's value when it holds an input that declares its own rules, as
+    /// [`Rules::nested`], [`Rules::each`], and [`Rules::each_value`] give it. `None` for a field
+    /// with only [`rules`](Self::rules).
+    #[must_use]
+    pub fn schema(&self) -> Option<Schema> {
+        self.definition.resolved_schema()
+    }
+}
+
 /// The rules for one field, in a form that [`Rules::field`] and [`Rules::each_value`] accept.
 ///
 /// Pass an array, `Vec`, or iterator of [`Rule`]s, or a tuple that mixes `Rule`s with rule objects
@@ -695,6 +746,26 @@ impl Rules {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The fields and their rules, in declaration order, for tools that describe an input, such as
+    /// a generator of API documentation.
+    ///
+    /// ```
+    /// use laravel::validation::{Rule, Rules};
+    ///
+    /// let rules = Rules::new()
+    ///     .field("name", [Rule::required(), Rule::max_length(100)])
+    ///     .nullable("nickname");
+    ///
+    /// let names: Vec<_> = rules.fields().map(|field| field.name()).collect();
+    /// assert_eq!(names, ["name", "nickname"]);
+    ///
+    /// let name = rules.fields().next().unwrap();
+    /// assert_eq!(name.rules()[1].name(), "max_length");
+    /// ```
+    pub fn fields(&self) -> impl Iterator<Item = FieldRules<'_>> {
+        self.0.iter().map(|(name, definition)| FieldRules { name, definition })
     }
 
     /// Adds rules for a field, after any rules the field already has. Pass an array or `Vec` of
