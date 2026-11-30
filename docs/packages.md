@@ -598,6 +598,8 @@ for field in NewUser::declared_rules().fields() {
 }
 ```
 
+A field's `label` is the name its messages show, and makes a good description. A custom rule is named `custom` unless its type implements `ValidationRule::name`, and `unique` and `exists` keep their names.
+
 <a name="testing-packages"></a>
 ## Testing packages
 

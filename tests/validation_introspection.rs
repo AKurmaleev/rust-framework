@@ -108,6 +108,44 @@ impl laravel::validation::ValidationRule for Odd {
     }
 }
 
+struct Slug;
+
+impl laravel::validation::ValidationRule for Slug {
+    async fn validate(&self, _: &laravel::validation::Field<'_>) -> Result<(), laravel::validation::RuleError> {
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "slug"
+    }
+}
+
+#[test]
+fn custom_rules_name_themselves() {
+    assert_eq!(Rule::custom(Slug).name(), "slug");
+    assert_eq!(Rule::custom(Odd).name(), "custom");
+}
+
+#[cfg(feature = "database")]
+#[test]
+fn database_rules_name_their_check() {
+    use laravel::validation::DatabaseRules;
+
+    assert_eq!(Rule::from(Rule::unique_in::<String>("posts", "slug")).name(), "unique");
+    assert_eq!(Rule::from(Rule::exists_in::<i64>("categories", "id")).name(), "exists");
+}
+
+#[test]
+fn fields_have_their_labels() {
+    let rules = Rules::new()
+        .field("email", [Rule::required()])
+        .label("email", "email address")
+        .field("name", [Rule::required()]);
+
+    let labels: Vec<_> = rules.fields().map(|field| field.label()).collect();
+    assert_eq!(labels, [Some("email address"), None]);
+}
+
 /// Packages match on rule names, so each one must stay the name of its constructor.
 #[test]
 fn every_rule_is_named_after_its_constructor() {

@@ -87,7 +87,7 @@ pub enum Schema {
     And(Vec<Rule>, Box<Self>),
     /// Leaf value rules (such as from `each(rule, ...)` or `Rules::each_value`).
     Values(Vec<Rule>),
-    /// A [`Password`](crate::hash::Password) leaf, scrubbed from old input and limited to 72 bytes.
+    /// A [`Password`](crate::hash::Password), which is a string.
     Password,
 }
 
@@ -909,6 +909,12 @@ pub trait ValidationRule: Send + Sync {
     fn implicit(&self) -> bool {
         false
     }
+
+    /// The rule's name, which [`Rule::name`] returns for a rule built with [`Rule::custom`], so
+    /// tools that describe inputs can recognize it. The default implementation returns `custom`.
+    fn name(&self) -> &'static str {
+        "custom"
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1080,6 +1086,13 @@ impl<'a> FieldRules<'a> {
     #[must_use]
     pub fn aliases(&self) -> &'a [String] {
         &self.definition.aliases
+    }
+
+    /// The field's label, from [`Rules::label`] or `#[validate(label = "..")]`, which messages show
+    /// for `:attribute`.
+    #[must_use]
+    pub fn label(&self) -> Option<&'a str> {
+        self.definition.presentation.label.as_deref()
     }
 
     /// The schema of the field's value when it holds an input that declares its own rules, as

@@ -285,7 +285,8 @@ impl Rule {
     /// A rule that a field's type implies, such as `uuid` for a `Uuid` field, has the name of the
     /// rule it implies, and a `String` field's type check is `string`. A
     /// [`Password`](crate::hash::Password) field and [`Rule::password`] are both `password`.
-    /// [`Rule::custom`] rules are `custom`, and `unique` and `exists` are `database`.
+    /// A [`Rule::custom`] rule has the [`name`](ValidationRule::name) its type gives it, `custom` by
+    /// default, and `unique` and `exists` are `unique` and `exists`.
     ///
     /// ```
     /// use laravel::validation::Rule;
@@ -1482,6 +1483,10 @@ impl ValidationRule for Rule {
     fn implicit(&self) -> bool {
         self.kind.implicit()
     }
+
+    fn name(&self) -> &'static str {
+        self.kind.name()
+    }
 }
 
 /// A rule that queries the database, such as `unique` and `exists`. Those rules are defined in a
@@ -1493,6 +1498,12 @@ pub trait DatabaseRule: fmt::Debug + Send + Sync + 'static {
     ///
     /// Returns an error when the query fails.
     fn check<'a>(&'a self, field: &'a Field<'a>) -> BoxFuture<'a, crate::Result<Option<Message>>>;
+
+    /// The rule's name, which [`Rule::name`] returns, such as `unique` or `exists`. The default
+    /// implementation returns `database`.
+    fn name(&self) -> &'static str {
+        "database"
+    }
 }
 
 /// Converts password requirements into a rule for one field, in place of the application's
@@ -1533,8 +1544,8 @@ impl Kind {
         match self {
             Self::FromType(rule) => rule.name(),
             Self::Bail => "bail",
-            Self::Custom(_) => "custom",
-            Self::Database(_) => "database",
+            Self::Custom(rule) => rule.0.name(),
+            Self::Database(rule) => rule.name(),
             Self::Required => "required",
             Self::Filled => "filled",
             Self::Present => "present",
@@ -2080,6 +2091,7 @@ struct CustomRule(Arc<dyn ErasedRule>);
 trait ErasedRule: Send + Sync {
     fn validate<'a>(&'a self, field: &'a Field<'_>) -> BoxFuture<'a, Result<(), RuleError>>;
     fn implicit(&self) -> bool;
+    fn name(&self) -> &'static str;
 }
 
 impl<T: ValidationRule + 'static> ErasedRule for T {
@@ -2089,6 +2101,10 @@ impl<T: ValidationRule + 'static> ErasedRule for T {
 
     fn implicit(&self) -> bool {
         ValidationRule::implicit(self)
+    }
+
+    fn name(&self) -> &'static str {
+        ValidationRule::name(self)
     }
 }
 
