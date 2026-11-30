@@ -1435,3 +1435,30 @@ async fn a_handler_reads_the_routes_while_handling_a_request() {
     response.assert_ok();
     assert_eq!(response.text(), "/api/posts /api/endpoints");
 }
+
+/// Count the application's routes.
+#[laravel::console::command("routes:count")]
+async fn count_routes(console: &mut laravel::console::Console) {
+    console.line(laravel::routing::routes().len().to_string());
+}
+
+#[tokio::test]
+async fn a_command_reads_the_routes() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/about", about);
+                route.get("/posts", list_posts);
+            });
+        })
+        .with_commands(|commands, _| {
+            commands.add::<count_routes>();
+        })
+        .create();
+
+    app.command("routes:count")
+        .await
+        .assert_successful()
+        .assert_output_contains(&app.routes().len().to_string());
+}
