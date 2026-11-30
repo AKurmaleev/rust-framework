@@ -170,8 +170,9 @@ pub struct RouteTable {
     handlers: HashMap<HandlerId, Vec<usize>>,
 }
 
-/// The current application's [`RouteTable`], from [`routes`].
-pub struct Routes(Context);
+/// The current application's [`RouteTable`], from [`routes`]. It holds only the application, so
+/// keeping it doesn't keep a request's state alive.
+pub struct Routes(Arc<crate::context::App>);
 
 impl std::ops::Deref for Routes {
     type Target = RouteTable;
@@ -209,7 +210,7 @@ impl std::fmt::Debug for Routes {
 #[track_caller]
 #[must_use]
 pub fn routes() -> Routes {
-    Routes(Context::expect("laravel::routing::routes()"))
+    Routes(Context::expect("laravel::routing::routes()").application())
 }
 
 impl RouteTable {

@@ -100,6 +100,133 @@ fn rules_built_by_hand_describe_their_settings() {
     assert!(bio.is_sometimes());
 }
 
+struct Odd;
+
+impl laravel::validation::ValidationRule for Odd {
+    async fn validate(&self, _: &laravel::validation::Field<'_>) -> Result<(), laravel::validation::RuleError> {
+        Ok(())
+    }
+}
+
+/// Packages match on rule names, so each one must stay the name of its constructor.
+#[test]
+fn every_rule_is_named_after_its_constructor() {
+    macro_rules! named {
+        ($($constructor:ident($($argument:expr),*)),* $(,)?) => {
+            $(assert_eq!(Rule::$constructor($($argument),*).name(), stringify!($constructor));)*
+        };
+    }
+
+    named!(
+        bail(),
+        string(),
+        min_length(1),
+        max_length(1),
+        one_of(["a"]),
+        not_one_of(["a"]),
+        confirmed(),
+        same("a"),
+        different("a"),
+        alpha(),
+        alpha_num(),
+        alpha_dash(),
+        ascii(),
+        lowercase(),
+        uppercase(),
+        starts_with(["a"]),
+        ends_with(["a"]),
+        doesnt_start_with(["a"]),
+        doesnt_end_with(["a"]),
+        digits(1),
+        digits_between(1, 2),
+        min_digits(1),
+        max_digits(1),
+        min_value(1),
+        max_value(1),
+        between(1, 2),
+        gt("a"),
+        gte("a"),
+        lt("a"),
+        lte("a"),
+        decimal(1),
+        decimal_between(1, 2),
+        multiple_of(2),
+        date(),
+        datetime(),
+        timezone(),
+        after("a"),
+        after_or_equal("a"),
+        after_today(),
+        today_or_after(),
+        before_today(),
+        today_or_before(),
+        before("a"),
+        before_or_equal("a"),
+        date_equals("a"),
+        email(),
+        url(["https"]),
+        uuid(None),
+        ulid(),
+        ip(),
+        ipv4(),
+        ipv6(),
+        mac_address(),
+        hex_color(),
+        json(),
+        base64(),
+        required(),
+        filled(),
+        present(),
+        missing(),
+        prohibited(),
+        accepted(),
+        declined(),
+        current_password(),
+        password(),
+        file(),
+        image(),
+        mimes(["png"]),
+        extensions(["png"]),
+        min_kilobytes(1),
+        max_kilobytes(1),
+        required_if("a", "b"),
+        required_unless("a", "b"),
+        required_with(["a"]),
+        required_with_all(["a"]),
+        required_without(["a"]),
+        required_without_all(["a"]),
+        required_if_accepted("a"),
+        required_if_declined("a"),
+        prohibited_if("a", "b"),
+        prohibited_unless("a", "b"),
+        prohibited_if_accepted("a"),
+        prohibited_if_declined("a"),
+        prohibits(["a"]),
+        accepted_if("a", "b"),
+        declined_if("a", "b"),
+        present_if("a", "b"),
+        present_unless("a", "b"),
+        present_with(["a"]),
+        present_with_all(["a"]),
+        missing_if("a", "b"),
+        missing_unless("a", "b"),
+        missing_with(["a"]),
+        missing_with_all(["a"]),
+        min_items(1),
+        max_items(1),
+        distinct(),
+        contains(["a"]),
+        doesnt_contain(["a"]),
+        list(),
+        allowed_keys(["a"]),
+        required_keys(["a"]),
+        custom(Odd),
+    );
+    assert_eq!(Rule::date_format(["%Y-%m-%d"]).unwrap().name(), "date_format");
+    assert_eq!(Rule::regex("a").unwrap().name(), "regex");
+    assert_eq!(Rule::not_regex("a").unwrap().name(), "not_regex");
+}
+
 #[test]
 fn rules_name_their_constructors_and_arguments() {
     let cases = [
