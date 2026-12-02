@@ -34,7 +34,7 @@ Whenever you need to customize how your application reports or renders errors, c
 <a name="debug-mode"></a>
 ## Debug mode
 
-The `APP_DEBUG` environment variable controls how much detail Laravel exposes when a server failure occurs. When `APP_DEBUG=true`, browsers receive a detailed debug page showing the error, where it happened, its chain of causes, and the incoming request, while JSON responses include the error's type, file, and line.
+The `APP_DEBUG` environment variable controls how much detail Laravel exposes when a server failure occurs. When `APP_DEBUG=true`, browsers receive a detailed debug page showing the error, where it happened, its chain of causes, and the incoming request, while JSON responses include the error's type, file, and line. The debug page hides the values of credential headers, such as `Authorization`, `Cookie`, and `X-Api-Key`.
 
 When `APP_DEBUG=false`, Laravel replaces failure messages with `"Server Error"` so internal messages written for your logs never leak to users. The only exception is a failure raised intentionally for clients with `abort_with`, such as `laravel::abort_with(503, "We're upgrading. Back in a minute.")`, which includes that message in JSON responses.
 
