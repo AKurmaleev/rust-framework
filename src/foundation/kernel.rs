@@ -19,7 +19,7 @@ use crate::context::{App, Context, InContext, Internals, RequestState};
 use crate::errors::{Handled, ResponseBoundary};
 use crate::http::middleware::TrustProxies;
 use crate::http::request::origin;
-use crate::http::request_id;
+use crate::http::request_id::{self, RequestIdInternals};
 use crate::http::{Around, AroundLayer, RequestId, call_next};
 use crate::session::Flash;
 
@@ -91,56 +91,75 @@ where
     request.extensions_mut().insert(kernel.app.encrypter.clone());
     request.extensions_mut().insert(crate::auth::AuthCache::default());
 
-    let started = Instant::now();
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
-
     let id = RequestId::of(request.headers());
     request.extensions_mut().insert(id.clone());
 
     let origin = origin(request.headers(), request.uri());
 
-    let is_health_check =
-        (method == Method::GET || method == Method::HEAD) && kernel.health.as_deref() == Some(path.as_str());
+    let is_health_check = (request.method() == Method::GET || request.method() == Method::HEAD)
+        && kernel.health.as_deref() == Some(request.uri().path());
 
-    let is_reload_stream = kernel.app.config.app.debug && method == Method::GET && path == crate::view::reload::PATH;
+    let is_reload_stream = kernel.app.config.app.debug
+        && request.method() == Method::GET
+        && request.uri().path() == crate::view::reload::PATH;
 
-    // Load balancers poll the health check, and the reload stream stays open, so neither is worth a span...
+    // Load balancers poll the health check, and the reload stream stays open, so neither is worth a span.
+    // Built-in log channels read request metadata from `Context` lazily on log events, so when no
+    // OpenTelemetry or custom layer listens for `request` spans, `request_span` returns `Span::none()`.
     let span = if is_health_check || is_reload_stream {
         Span::none()
     } else {
         request_span(&mut request, &id, &origin)
     };
+    let has_span = !span.is_disabled();
 
     if let Some(RecordRoot(recorded)) = request.extensions().get::<RecordRoot>() {
         let _ = recorded.set(origin.clone());
     }
 
-    let context = Context::new(Arc::clone(&kernel.app), Some(RequestState::new(&request, origin)));
+    let context = Context::new(
+        Arc::clone(&kernel.app),
+        Some(RequestState::new(&request, origin).with_id(id.as_arc())),
+    );
 
-    // Outside local development, the platform's access logs already record each request...
-    let mut line = RequestLine {
+    // Outside local development, the platform's access logs already record each request.
+    // Check the subscriber's max level instead of `tracing::enabled!`, which leaks per-layer
+    // filter state into the next span or event (tokio-rs/tracing#2519).
+    let quiet = is_health_check || is_reload_stream || !kernel.app.config.app.env.is_local();
+    let max_level = tracing::level_filters::LevelFilter::current();
+    let log_request = if quiet {
+        max_level >= tracing::Level::DEBUG
+    } else {
+        max_level >= tracing::Level::INFO
+    };
+    let mut line = (has_span || log_request).then(|| RequestLine {
         context: context.clone(),
         span: span.clone(),
-        method,
-        path,
-        started,
-        quiet: is_health_check || is_reload_stream || !kernel.app.config.app.env.is_local(),
+        started: log_request.then(Instant::now),
+        quiet,
         status: CLIENT_CLOSED_REQUEST,
-    };
+    });
 
     let response = if is_health_check {
-        Some(health(&kernel.app).instrument(span.clone()).await)
+        Some(health(&kernel.app).await)
     } else if is_reload_stream {
         Some(crate::view::reload::stream(&context))
     } else {
         let cut_off = context.cutting_off();
-        let handled = context.clone().scope(call_next(next, request)).instrument(span.clone());
-
-        tokio::select! {
-            biased;
-            () = cut_off => None,
-            response = handled => Some(response),
+        let scoped = context.clone().scope(call_next(next, request));
+        if has_span {
+            let handled = scoped.instrument(span.clone());
+            tokio::select! {
+                biased;
+                () = cut_off => None,
+                response = handled => Some(response),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = cut_off => None,
+                response = scoped => Some(response),
+            }
         }
     };
     let mut response = match response {
@@ -157,24 +176,32 @@ where
         response.headers_mut().entry(request_id::HEADER_NAME).or_insert(value);
     }
 
-    let _entered = span.enter();
-
     if response.extensions_mut().remove::<Flash>().is_some() {
-        tracing::warn!(
-            target: REQUEST_TARGET,
-            "data flashed with a redirect was dropped, since the route has no session; \
-             flash data needs the `web` middleware group"
-        );
+        let _entered = has_span.then(|| span.enter());
+        context.clone().sync_scope(|| {
+            tracing::warn!(
+                target: REQUEST_TARGET,
+                "data flashed with a redirect was dropped, since the route has no session; \
+                 flash data needs the `web` middleware group"
+            );
+        });
     }
 
     let status = response.status().as_u16();
-    span.record("http.response.status_code", i64::from(status));
-    if response.status().is_server_error() {
-        match response.extensions().get::<Handled>() {
-            Some(handled) => super::telemetry::fail(&span, &*handled.error),
-            None => super::telemetry::fail(&span, &super::telemetry::Summary::server_status(response.status())),
+    if has_span {
+        let _entered = span.enter();
+        span.record("http.response.status_code", i64::from(status));
+        if response.status().is_server_error() {
+            match response.extensions().get::<Handled>() {
+                Some(handled) => super::telemetry::fail(&span, &*handled.error),
+                None => super::telemetry::fail(&span, &super::telemetry::Summary::server_status(response.status())),
+            }
         }
     }
+
+    let Some(mut line) = line.take() else {
+        return response;
+    };
 
     // The server drops the body of a response that can't have one unread...
     if matches!(status, 100..=199 | 204 | 304) {
@@ -185,15 +212,15 @@ where
 
 /// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
 fn request_span(request: &mut axum::extract::Request, id: &RequestId, origin: &str) -> Span {
-    let method = request.method();
+    let method = request.method().as_str();
     let path = request.uri().path();
-    let otel_method = super::telemetry::http_method(method.as_str());
+    let otel_method = super::telemetry::http_method(method);
     let span = tracing::info_span!(
         target: REQUEST_TARGET,
         "request",
-        id = %id,
-        method = %method,
-        path = %path,
+        id = id.as_str(),
+        method = method,
+        path = path,
         route = tracing::field::Empty,
         otel.name = otel_method.name,
         otel.kind = "server",
@@ -202,14 +229,16 @@ fn request_span(request: &mut axum::extract::Request, id: &RequestId, origin: &s
         http.request.method_original = otel_method.original,
         http.route = tracing::field::Empty,
         http.response.status_code = tracing::field::Empty,
-        url.path = %path,
+        url.path = path,
         url.scheme = origin.split_once("://").map(|(scheme, _)| scheme),
     );
-    #[cfg(feature = "opentelemetry")]
-    super::telemetry::continue_trace(&span, request.headers());
-    request
-        .extensions_mut()
-        .insert(super::telemetry::RequestSpan(span.clone()));
+    if !span.is_disabled() {
+        #[cfg(feature = "opentelemetry")]
+        super::telemetry::continue_trace(&span, request.headers());
+        request
+            .extensions_mut()
+            .insert(super::telemetry::RequestSpan(span.clone()));
+    }
 
     span
 }
@@ -223,46 +252,48 @@ const CLIENT_CLOSED_REQUEST: u16 = 499;
 struct RequestLine {
     context: Context,
     span: Span,
-    method: Method,
-    path: String,
-    started: Instant,
+    started: Option<Instant>,
     quiet: bool,
     status: u16,
 }
 
 impl Drop for RequestLine {
     fn drop(&mut self) {
-        let Self {
-            method, path, status, ..
-        } = self;
-        let elapsed = self.started.elapsed();
-        let duration_ms = crate::foundation::telemetry::duration_ms(elapsed);
-        let _entered = self.span.enter();
-        // In the request's context, so the line carries its values and Laravel Cloud's request ID. The macros
-        // format the elapsed time only when a channel takes the line...
-        self.context.clone().sync_scope(|| {
-            if self.quiet {
-                tracing::debug!(
-                    target: REQUEST_TARGET,
-                    status,
-                    duration_ms,
-                    "{method} {path} {status} {}",
-                    crate::console::theme::elapsed(elapsed)
-                );
-            } else {
-                tracing::info!(
-                    target: REQUEST_TARGET,
-                    status,
-                    duration_ms,
-                    "{method} {path} {status} {}",
-                    crate::console::theme::elapsed(elapsed)
-                );
-            }
-        });
-        drop(_entered);
+        if let Some(started) = self.started {
+            let elapsed = started.elapsed();
+            let duration_ms = crate::foundation::telemetry::duration_ms(elapsed);
+            let status = self.status;
+            let _entered = (!self.span.is_disabled()).then(|| self.span.enter());
+            // In the request's context, so the line carries its request metadata, values, and Laravel
+            // Cloud's request ID. The macros format the elapsed time only when a channel takes the line...
+            self.context.clone().sync_scope(|| {
+                let request = self.context.request();
+                let method = request.map_or("", |request| request.method().as_str());
+                let path = request.map_or("", RequestState::path);
+                if self.quiet {
+                    tracing::debug!(
+                        target: REQUEST_TARGET,
+                        status,
+                        duration_ms,
+                        "{method} {path} {status} {}",
+                        crate::console::theme::elapsed(elapsed)
+                    );
+                } else {
+                    tracing::info!(
+                        target: REQUEST_TARGET,
+                        status,
+                        duration_ms,
+                        "{method} {path} {status} {}",
+                        crate::console::theme::elapsed(elapsed)
+                    );
+                }
+            });
+        }
         // End the OpenTelemetry span now so detached `task::background` work holding a parent
         // handle doesn't inflate the HTTP request span's duration.
-        super::telemetry::end_now(&self.span);
+        if !self.span.is_disabled() {
+            super::telemetry::end_now(&self.span);
+        }
     }
 }
 

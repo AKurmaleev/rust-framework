@@ -57,6 +57,17 @@ impl RequestId {
     }
 }
 
+/// Framework-only accessors on [`RequestId`], kept off its public API.
+pub trait RequestIdInternals {
+    fn as_arc(&self) -> Arc<str>;
+}
+
+impl RequestIdInternals for RequestId {
+    fn as_arc(&self) -> Arc<str> {
+        Arc::clone(&self.0)
+    }
+}
+
 /// Whether a client's ID is safe to keep. The logs include the ID, so it's accepted only when it
 /// can't forge a log line. It must be 1 to 128 characters long and use only ASCII letters, digits,
 /// `-`, `_`, `.`, and `:`.

@@ -7,7 +7,7 @@ mod values;
 
 use std::fmt;
 use std::panic::Location;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::{Map, Value};
 
@@ -79,11 +79,14 @@ pub struct App {
 }
 
 pub struct RequestState {
+    id: Option<Arc<str>>,
+    method: http::Method,
     origin: String,
     /// The request's path, without its query or a trailing slash.
     path: String,
     /// The request's query, still percent-encoded and without its `?`.
     query: String,
+    route: OnceLock<Arc<str>>,
     referer: Option<String>,
     broadcast_socket: Option<String>,
     cloud_request_id: Option<String>,
@@ -106,9 +109,12 @@ impl RequestState {
         let headers = request.headers();
 
         Self {
+            id: None,
+            method: request.method().clone(),
             origin,
             path: request.uri().path().to_owned(),
             query: request.uri().query().unwrap_or_default().to_owned(),
+            route: OnceLock::new(),
             referer: headers
                 .get(http::header::REFERER)
                 .and_then(|value| value.to_str().ok())
@@ -127,6 +133,23 @@ impl RequestState {
         }
     }
 
+    /// Attach the request's ID so loggers can include it without a tracing span.
+    #[must_use]
+    pub fn with_id(mut self, id: Arc<str>) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// The request's ID, when the kernel generated or accepted one.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// The request's HTTP method.
+    pub fn method(&self) -> &http::Method {
+        &self.method
+    }
+
     /// The request's origin, such as `https://example.com`.
     pub fn origin(&self) -> &str {
         &self.origin
@@ -140,6 +163,16 @@ impl RequestState {
     /// The request's query, still percent-encoded and without its `?`.
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    /// The matched route pattern, such as `/users/{user}`, once routing matches a route.
+    pub fn route(&self) -> Option<&str> {
+        self.route.get().map(Arc::as_ref)
+    }
+
+    /// Record the matched route pattern for this request.
+    pub fn set_route(&self, route: Arc<str>) {
+        let _ = self.route.set(route);
     }
 
     pub fn referer(&self) -> Option<&str> {

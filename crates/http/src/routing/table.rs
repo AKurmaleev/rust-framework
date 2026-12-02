@@ -22,7 +22,7 @@ use super::model::__Parameter;
 use super::pattern::{Placeholder, Segment, encode_text};
 use super::router::{ANY, Route, ScopedBindings, Target, method_filter};
 use super::url::{Params, encode_path, encode_segment};
-use crate::context::Context;
+use crate::context::{Context, Internals};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
@@ -47,7 +47,7 @@ pub struct CurrentRoute {
 struct RouteIdentity {
     handler: Option<HandlerId>,
     handler_name: String,
-    uri: String,
+    uri: Arc<str>,
     domain: Option<String>,
     group: Option<Group>,
     head: Option<Arc<Head>>,
@@ -716,7 +716,7 @@ fn compile_route(route: &Route, middleware: &MiddlewareConfig, serving: &Serving
     let identity = Arc::new(RouteIdentity {
         handler: route.target.handler(),
         handler_name: route.target.to_string(),
-        uri: route.uri.clone(),
+        uri: Arc::from(route.uri.as_str()),
         domain: route.domain.clone(),
         group: route.group,
         head: (!route.head.is_empty()).then(|| Arc::new(route.head.clone())),
@@ -790,20 +790,23 @@ where
         domain.append(&mut params);
         params = domain;
     }
-    let span = parts
-        .extensions
-        .get::<crate::foundation::telemetry::RequestSpan>()
-        .map_or_else(tracing::Span::current, |span| span.0.clone());
-    span.record("route", route.uri.as_str());
-    span.record("http.route", route.uri.as_str());
-    #[cfg(feature = "opentelemetry")]
-    {
-        let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
-        crate::foundation::telemetry::rename(&span, format!("{method} {}", route.uri));
+    // Before the route's middleware run, so pages, logs, and errors they render see the route's metadata...
+    if let Some(context) = Context::current() {
+        if let Some(request) = context.request() {
+            request.set_route(Arc::clone(&route.uri));
+        }
+        if let Some(head) = &route.head {
+            crate::head::change(&context, |request| request.route = Some(Arc::clone(head)));
+        }
     }
-    // Before the route's middleware run, so pages and errors they render see the route's metadata...
-    if let (Some(head), Some(context)) = (&route.head, Context::current()) {
-        crate::head::change(&context, |request| request.route = Some(Arc::clone(head)));
+    if let Some(span) = parts.extensions.get::<crate::foundation::telemetry::RequestSpan>() {
+        span.0.record("route", route.uri.as_ref());
+        span.0.record("http.route", route.uri.as_ref());
+        #[cfg(feature = "opentelemetry")]
+        {
+            let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
+            crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
+        }
     }
     parts.extensions.insert(crate::container::RouteLocation(route.location));
     parts.extensions.insert(CurrentRoute { route, params });
