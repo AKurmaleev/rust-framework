@@ -706,16 +706,21 @@ fn compile_paths(
         fallback.fallback_service(root_fallback.unwrap_or_else(|| axum::routing::get(not_found).fallback(not_found)));
 
     let unmatched = serving.unmatched;
+    let assets = ServeAssets { assets, fallback };
     let static_files = ServeDir::new(public_path)
         .call_fallback_on_method_not_allowed(true)
-        .fallback(ServeAssets { assets, fallback });
+        .fallback(assets.clone());
 
     router
         .fallback_service(axum::routing::any(move |request: axum::extract::Request| {
             let static_files = static_files.clone();
+            let assets = assets.clone();
             async move {
                 match unmatched(request).await {
                     Ok(response) => response,
+                    Err(request) if is_hidden(request.uri().path()) => {
+                        assets.oneshot(request).await.expect("asset serving is infallible")
+                    }
                     Err(request) => static_files
                         .oneshot(request)
                         .await
@@ -732,6 +737,16 @@ fn compile_paths(
                 abort(405).into_response()
             }
         })
+}
+
+/// Whether a request path names a hidden file or directory in `public/`, such as `.env` or
+/// `.git/config`, which are never served. `.well-known` isn't hidden.
+fn is_hidden(path: &str) -> bool {
+    // Decoded whole before splitting, as the file server reads it, so `%2F` can't hide a dot...
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8_lossy()
+        .split(['/', '\\'])
+        .any(|segment| segment.starts_with('.') && segment != ".well-known")
 }
 
 async fn not_found() -> Error {
