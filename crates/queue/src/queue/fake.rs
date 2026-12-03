@@ -745,6 +745,41 @@ impl std::ops::Deref for Fakes {
 }
 
 impl Fakes {
+    pub(super) fn record_dispatch(
+        &self,
+        payload: &Payload,
+        connection: &str,
+        queue: &str,
+        delay: Duration,
+    ) -> crate::Result<bool> {
+        let Some(policy) = &payload.unique else {
+            return Ok(self.record(payload, connection, queue, delay));
+        };
+        let Some(recording) = self.active() else {
+            return Ok(false);
+        };
+        let mut state = recording.state();
+        if !state.selects(&payload.job) {
+            return Ok(false);
+        }
+        let now = std::time::Instant::now();
+        let identity = (policy.namespace.clone(), policy.key.clone());
+        if state.unique.get(&identity).is_some_and(|until| *until > now) {
+            return Err(super::DuplicateJob.into());
+        }
+        let until = now
+            .checked_add(Duration::from_millis(policy.ttl_ms))
+            .ok_or(super::unique::UniqueError::Invalid("fake TTL overflow"))?;
+        state.unique.insert(identity, until);
+        state.records.push(Record {
+            payload: payload.clone(),
+            connection: connection.to_owned(),
+            queue: queue.to_owned(),
+            delay,
+        });
+        Ok(true)
+    }
+
     pub(super) fn record(&self, payload: &Payload, connection: &str, queue: &str, delay: Duration) -> bool {
         let Some(recording) = self.active() else {
             return false;
@@ -806,6 +841,7 @@ impl Recording {
 
 #[derive(Default)]
 struct State {
+    unique: std::collections::HashMap<(String, String), std::time::Instant>,
     only: Option<HashSet<&'static str>>,
     except: HashSet<&'static str>,
     records: Vec<Record>,

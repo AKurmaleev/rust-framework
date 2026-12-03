@@ -22,6 +22,8 @@ mod queue_middleware;
 mod queue_models;
 #[cfg(feature = "redis")]
 mod queue_redis;
+#[cfg(all(feature = "database-sqlite", feature = "redis"))]
+mod queue_uniqueness;
 #[cfg(feature = "database")]
 mod queue_worker;
 mod schedule;

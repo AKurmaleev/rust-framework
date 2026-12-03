@@ -56,16 +56,21 @@ pub type DatabaseStoreFactory = fn(&Container, &crate::config::cache::DatabaseSt
 
 enum Slot {
     Defined(StoreConfig),
-    Created { id: u64, store: Arc<dyn ErasedStore> },
+    Created {
+        id: u64,
+        store: Arc<dyn ErasedStore>,
+        unique: bool,
+    },
 }
 
 impl Slot {
-    fn created(store: Arc<dyn ErasedStore>) -> Self {
+    fn created(store: Arc<dyn ErasedStore>, unique: bool) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
         Self::Created {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             store,
+            unique,
         }
     }
 }
@@ -155,19 +160,20 @@ impl CacheManager {
     fn resolve(&self, name: &str) -> Result<(u64, Arc<dyn ErasedStore>)> {
         let config = match self.stores.lock().unwrap_or_else(PoisonError::into_inner).get(name) {
             None => return Err(crate::error::fail(format!("cache store `{name}` isn't defined"))),
-            Some(Slot::Created { id, store }) => return Ok((*id, Arc::clone(store))),
+            Some(Slot::Created { id, store, .. }) => return Ok((*id, Arc::clone(store))),
             Some(Slot::Defined(config)) => config.clone(),
         };
 
         // Create outside the lock, since a failover store resolves the stores it uses...
         let created = self.create(name, &config)?;
+        let unique = self.unique_backend(&config);
 
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = stores.entry(name.to_owned()).or_insert(Slot::Defined(config));
         if let Slot::Defined(_) = slot {
-            *slot = Slot::created(created);
+            *slot = Slot::created(created, unique);
         }
-        let Slot::Created { id, store } = slot else {
+        let Slot::Created { id, store, .. } = slot else {
             unreachable!("the store was just created");
         };
 
@@ -175,6 +181,79 @@ impl CacheManager {
         drop(stores);
 
         Ok(resolved)
+    }
+
+    // Capability is attached only by the built-in factory, never by a Store implementation.
+    fn unique_backend(&self, config: &StoreConfig) -> bool {
+        #[cfg(feature = "redis")]
+        if let StoreConfig::Redis(redis) = config {
+            return !self.drivers.0.contains_key("redis")
+                && self
+                    .services
+                    .config()
+                    .redis
+                    .connections
+                    .get(&redis.lock_connection)
+                    .is_some_and(|connection| matches!(connection.source, crate::config::redis::Source::Url(_)));
+        }
+        let _ = config;
+        false
+    }
+
+    /// Resolve and pin the built-in standalone Redis repository for queue ownership.
+    ///
+    /// Rejects custom factories and runtime replacements before an ownership operation.
+    #[doc(hidden)]
+    pub fn unique_lock_store(&self, name: &str) -> Result<Repository> {
+        self.unique_lock_binding(name).map(|(repository, _)| repository)
+    }
+
+    /// Resolve the actual standalone lock handle and its credential-free identity before I/O.
+    /// Runtime endpoint/database changes fail closed; the returned repository pins that handle.
+    ///
+    /// # Errors
+    /// Fails for unsupported stores, invalid connections or binding drift.
+    #[doc(hidden)]
+    pub fn unique_lock_binding(&self, name: &str) -> Result<(Repository, String)> {
+        let (id, _) = self.resolve(name)?;
+        let trusted = matches!(self.stores.lock().unwrap_or_else(PoisonError::into_inner).get(name), Some(Slot::Created { id: current, unique: true, .. }) if *current == id);
+        if !trusted {
+            return Err(crate::error::fail(
+                "unique jobs require an unmodified built-in standalone Redis lock store",
+            ));
+        }
+        #[cfg(feature = "redis")]
+        {
+            let config = self.services.config();
+            let Some(StoreConfig::Redis(store)) = config.cache.stores.get(name) else {
+                return Err(crate::error::fail("unique coordinator store definition changed"));
+            };
+            let redis = self
+                .services
+                .built::<crate::redis::RedisManager>()
+                .ok_or_else(|| crate::error::fail("the Redis manager is unavailable"))?;
+            let connection = redis.connection(&store.lock_connection)?;
+            let binding = connection.standalone_binding().ok_or_else(|| {
+                crate::error::fail("unique jobs require an unmodified built-in standalone Redis lock store")
+            })?;
+            let expected = config
+                .redis
+                .connections
+                .get(&store.lock_connection)
+                .ok_or_else(|| crate::error::fail("unique coordinator definition is missing"))?;
+            if !connection.matches_standalone_binding(expected)? {
+                return Err(crate::error::fail(
+                    "unique coordinator binding changed; ownership expires by TTL",
+                ));
+            }
+            let pinned = Arc::new(redis::RedisStore::with_unique_lock(redis, store, connection));
+            Ok((Repository::new(name, Arc::clone(&self.prefix), pinned, id), binding))
+        }
+        #[cfg(not(feature = "redis"))]
+        {
+            let _ = id;
+            Err(crate::error::fail("unique coordination requires the redis feature"))
+        }
     }
 
     /// The default store, named by `config.cache.default`.
@@ -214,7 +293,7 @@ impl CacheManager {
     /// ```
     pub fn add_store(&self, name: impl Into<String>, store: impl Store) {
         let name = name.into();
-        let slot = Slot::created(Arc::new(store));
+        let slot = Slot::created(Arc::new(store), false);
         let replaced = self
             .stores
             .lock()

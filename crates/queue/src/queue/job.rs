@@ -28,6 +28,15 @@ pub trait Job: Queueable {
     /// packages, doesn't start.
     const NAME: &'static str;
 
+    /// Whether this job declares uniqueness, known before reading runtime options or stored data.
+    ///
+    /// `#[job(unique_for = .., unique_via = "..")]` sets this automatically. Manual implementations
+    /// must set it to `true`, return both uniqueness options from every `options()` snapshot, and
+    /// implement a nonempty `unique_id`. A mismatch returns [`InvalidUniqueDeclaration`] before
+    /// dispatch effects. Retained work uses this declaration for missing-policy/composition checks
+    /// without evaluating runtime options. Leave it `false` for ordinary jobs.
+    const UNIQUE: bool = false;
+
     /// The job's queue, retries, and timeout. Defaults to [`JobOptions::new`].
     #[must_use]
     fn options() -> JobOptions {
@@ -65,6 +74,14 @@ pub trait Job: Queueable {
     /// attempts don't debounce.
     #[must_use]
     fn debounce_id(&self) -> String {
+        String::new()
+    }
+
+    /// The trusted tenant/business identity for declared uniqueness, evaluated before encoding.
+    ///
+    /// Unique declarations require an explicit, nonempty identity. Ordinary jobs do not use it.
+    #[must_use]
+    fn unique_id(&self) -> String {
         String::new()
     }
 
@@ -113,6 +130,10 @@ pub struct JobOptions {
     /// Of the waiting dispatches with the same [debounce ID](Job::debounce_id), only the latest
     /// runs.
     pub debounce_for: Option<ExactDuration>,
+    /// Finite admission ownership lifetime; validated before dispatch effects.
+    pub unique_for: Option<ExactDuration>,
+    /// Named standalone Redis cache store used for admission ownership.
+    pub unique_via: Option<&'static str>,
     /// How long the first of a debounced job's waiting dispatches may wait before a dispatch runs
     /// without waiting, or `None` for no limit. The queue ignores this limit without
     /// `debounce_for`.
@@ -174,6 +195,20 @@ impl JobOptions {
         self
     }
 
+    /// Suppress duplicate admission until terminal settlement or this finite lifetime expires.
+    #[must_use]
+    pub fn unique_for(mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.unique_for = Some(crate::clock::exact_duration(lifetime).into());
+        self
+    }
+
+    /// Coordinate declared uniqueness in this named cache store.
+    #[must_use]
+    pub const fn unique_via(mut self, store: &'static str) -> Self {
+        self.unique_via = Some(store);
+        self
+    }
+
     /// Hold each dispatch this long, and run only the latest dispatch with the same debounce ID.
     #[must_use]
     pub fn debounce_for(mut self, delay: impl Into<ZonedDateTimeArithmetic>) -> Self {
@@ -199,6 +234,11 @@ impl JobOptions {
         self
     }
 }
+
+/// Runtime uniqueness options do not match the job's static [`Job::UNIQUE`] declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid unique declaration: Job::UNIQUE must match paired unique_for and unique_via options")]
+pub struct InvalidUniqueDeclaration;
 
 /// A dispatched job's unique ID, which is a time-ordered UUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -245,6 +285,12 @@ pub struct ParseIdError(
     #[doc(hidden)]
     pub uuid::Error,
 );
+
+/// Admission was refused because this job's business identity is already owned.
+/// No new job was queued; the existing holder is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the unique job already has an active admission owner")]
+pub struct DuplicateJob;
 
 /// The error for a job that ran longer than its `timeout` and was stopped.
 ///
@@ -305,8 +351,8 @@ mod sealed {
 }
 
 /// Restore a job from its data, then return the future that runs it.
-type Run = fn(Value, Arc<Attempt>) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>>;
-type Failed = for<'a> fn(Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>>;
+type Run = fn(u32, Value, Arc<Attempt>) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>>;
+type Failed = for<'a> fn(u32, Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>>;
 
 /// A job type the queue can run from a payload, registered by [`#[job]`](macro@super::job).
 #[doc(hidden)]
@@ -315,6 +361,7 @@ pub struct __Registration {
     name: &'static str,
     pub(crate) type_name: fn() -> &'static str,
     options: fn() -> JobOptions,
+    unique: bool,
     run: Run,
     failed: Failed,
 }
@@ -326,6 +373,7 @@ impl __Registration {
             name: J::NAME,
             type_name: std::any::type_name::<J>,
             options: J::options,
+            unique: J::UNIQUE,
             run: run::<J>,
             failed: failed::<J>,
         }
@@ -333,6 +381,10 @@ impl __Registration {
 }
 
 impl __Registration {
+    pub(crate) const fn requires_unique(&self) -> bool {
+        self.unique
+    }
+
     pub(crate) fn find(name: &str) -> Result<&'static Self> {
         registry().get(name).copied().ok_or_else(|| {
             crate::error::fail(format!(
@@ -352,28 +404,34 @@ impl __Registration {
     /// Restore the job from `data`, then return the future that runs it.
     pub(crate) fn run(
         &self,
+        model_data_version: u32,
         data: Value,
         attempt: Arc<Attempt>,
     ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>> {
-        (self.run)(data, attempt)
+        (self.run)(model_data_version, data, attempt)
     }
 
     /// Restore the job from `data`, then return the future that runs its `failed` hook.
     pub(crate) fn failed<'a>(
         &self,
+        model_data_version: u32,
         data: Value,
         error: &'a Error,
         attempt: &'a Attempt,
     ) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>> {
-        (self.failed)(data, error, attempt)
+        (self.failed)(model_data_version, data, error, attempt)
     }
 }
 
 inventory::collect!(__Registration);
 
-fn run<J: Job>(data: Value, attempt: Arc<Attempt>) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>> {
+fn run<J: Job>(
+    model_data_version: u32,
+    data: Value,
+    attempt: Arc<Attempt>,
+) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>> {
     Box::pin(async move {
-        let job = restore::<J>(data).await?;
+        let job = restore::<J>(model_data_version, data).await?;
 
         Ok(Box::pin(async move {
             let middleware = job.middleware();
@@ -393,19 +451,20 @@ fn run<J: Job>(data: Value, attempt: Arc<Attempt>) -> BoxFuture<'static, Result<
 }
 
 fn failed<'a, J: Job>(
+    model_data_version: u32,
     data: Value,
     error: &'a Error,
     attempt: &'a Attempt,
 ) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>> {
     Box::pin(async move {
-        let job = restore::<J>(data).await?;
+        let job = restore::<J>(model_data_version, data).await?;
 
         Ok(Box::pin(job.failed(error, attempt)) as BoxFuture<'a, Result<()>>)
     })
 }
 
-pub(crate) async fn restore<J: Job>(data: Value) -> Result<J> {
-    J::__restore(data)
+pub(crate) async fn restore<J: Job>(model_data_version: u32, data: Value) -> Result<J> {
+    J::__restore_versioned(data, model_data_version)
         .await
         .map_err(|error| super::queueable::restore_error("job", J::NAME, error))
 }

@@ -128,10 +128,14 @@ impl<J: Job> PendingDispatch<J> {
     async fn send(self) -> Result<JobId> {
         let context = Context::expect_for("laravel::queue::dispatch()", self.caller);
         let manager = QueueManager::of(context.services());
-        let (connection, queue) =
-            manager.route(self.connection.as_deref(), self.queue.as_deref().or(J::options().queue))?;
+        let options = J::options();
+        let (connection, queue) = manager.route(self.connection.as_deref(), self.queue.as_deref().or(options.queue))?;
         let delay = self.delay.map(|delay| delay.remaining());
-        let mut payload = Payload::new(EncodedJob::new(self.job)?, &context.values());
+        let mut payload = Payload::new(
+            EncodedJob::from_ref_with_options(&self.job, &options)?,
+            &context.values(),
+        );
+        drop(self.job);
         payload.group = self.group;
         payload.deduplication_id = self.deduplication_id;
         payload.display_name = self.display_name;
@@ -152,22 +156,45 @@ pub(super) fn send(
     delay: Option<Duration>,
 ) -> BoxFuture<'static, Result<()>> {
     let push = move || async move {
-        let (delay, claim) = debounce::claim(&mut payload, delay).await?;
-        if manager.fakes.record(&payload, &connection, &queue, delay) {
+        let model_data_version = payload.model_data_version()?;
+        if let Some(policy) = &payload.unique {
+            manager.preflight_unique(&connection, policy, delay.unwrap_or_default())?;
+        }
+        let (delay, claim) = if payload.unique.is_some() {
+            (delay.unwrap_or_default(), None)
+        } else {
+            debounce::claim(&mut payload, delay).await?
+        };
+        if manager.fakes.record_dispatch(&payload, &connection, &queue, delay)? {
             return Ok(());
+        }
+        let prepared = if payload.unique.is_some() {
+            drop(payload.encode()?);
+            Some(manager.prepare_unique_push(&connection, &queue, delay)?)
+        } else {
+            None
+        };
+        if let Some(policy) = &mut payload.unique {
+            policy.acquire(payload.id, model_data_version).await?;
         }
         // The sync connection runs every dispatch, so a concurrent dispatch mustn't replace this one...
         if manager.runs_inline(&connection)? {
             payload.debounce_id = None;
         }
 
-        let pushed = manager.push(&connection, &queue, &payload, delay).await;
+        let pushed = match prepared {
+            Some(push) => push(payload.encode()?).await,
+            None => manager.push(&connection, &queue, &payload, delay).await,
+        };
         if pushed.is_err()
             && let Some(claim) = claim
         {
             claim.release().await;
         }
-        pushed
+        pushed.map_err(|error| match &payload.unique {
+            Some(policy) => policy.uncertain(error),
+            None => error,
+        })
     };
 
     Box::pin(super::after_commit(push))
@@ -191,8 +218,9 @@ pub fn dispatch_borrowed<J: Job>(
 ) -> BoxFuture<'static, Result<JobId>> {
     let context = Context::expect_for("laravel::schedule::Schedule::job()", caller);
     let manager = QueueManager::of(context.services());
-    let routed = manager.route(connection, queue.or(J::options().queue));
-    let encoded = EncodedJob::from_ref(job);
+    let options = J::options();
+    let routed = manager.route(connection, queue.or(options.queue));
+    let encoded = EncodedJob::from_ref_with_options(job, &options);
     let values = context.values();
 
     Box::pin(async move {
@@ -264,8 +292,9 @@ impl PendingBulk {
     }
 
     async fn send(self) -> Result<Vec<JobId>> {
-        let jobs = self
-            .jobs?
+        let links = self.jobs?;
+        super::unique::reject_links(&links)?;
+        let jobs = links
             .into_iter()
             .map(|link| match link {
                 Link::Job(job) => Ok(job),
@@ -301,6 +330,9 @@ impl IntoFuture for PendingBulk {
 }
 
 async fn send_bulk(manager: Inject<QueueManager>, payloads: Vec<(Payload, String, String)>) -> Result<()> {
+    for (payload, _, _) in &payloads {
+        payload.model_data_version()?;
+    }
     let mut target: Option<(String, String)> = None;
     let mut group = Vec::new();
     for (payload, connection, queue) in payloads {
@@ -338,10 +370,15 @@ pub(super) fn own_queue(job: &str) -> Option<&'static str> {
 }
 
 pub(super) async fn run_now<J: Job>(job: J, caller: &'static Location<'static>) -> Result<()> {
+    let options = J::options();
+    if J::UNIQUE || options.unique_for.is_some() || options.unique_via.is_some() {
+        return Err(super::unique::UniqueError::Unsupported("synchronous dispatch").into());
+    }
     let context = Context::expect_for("laravel::queue::dispatch_sync()", caller);
     let manager = QueueManager::of(context.services());
-    let queue = J::options().queue.unwrap_or("default");
-    let mut payload = Payload::new(EncodedJob::new(job)?, &context.values());
+    let queue = options.queue.unwrap_or("default");
+    let mut payload = Payload::new(EncodedJob::from_ref_with_options(&job, &options)?, &context.values());
+    drop(job);
     payload.debounce_id = None;
     if manager.fakes.record(&payload, "sync", queue, Duration::ZERO) {
         return Ok(());

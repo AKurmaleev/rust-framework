@@ -13,6 +13,8 @@ pub(crate) struct Options {
     name: Option<syn::LitStr>,
     setters: Vec<TokenStream>,
     pub(crate) debounce_for: bool,
+    pub(crate) unique_for: bool,
+    unique_via: bool,
 }
 
 /// The options a job and a queued listener share.
@@ -29,7 +31,7 @@ pub(crate) const NAMES: [&str; 9] = [
 ];
 
 const OPTIONS: &str = "`name`, `queue`, `tries`, `max_errors`, `backoff`, `timeout`, `retry_for`, `debounce_for`, \
-     `max_wait` or `fail_when_missing_models`";
+     `max_wait`, `unique_for`, `unique_via` or `fail_when_missing_models`";
 
 impl Parse for Options {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -84,6 +86,15 @@ impl Parse for Options {
                         .setters
                         .push(quote_spanned!(value.span()=> .backoff([#(#delays),*])));
                 }
+                "unique_for" => {
+                    options.unique_for = true;
+                    options.setters.push(quote_spanned!(value.span()=> .unique_for(#value)));
+                }
+                "unique_via" => {
+                    options.unique_via = true;
+                    let store = syntax::string(value, "unique_via")?;
+                    options.setters.push(quote!(.unique_via(#store)));
+                }
                 "timeout" => options.setters.push(quote_spanned!(value.span()=> .timeout(#value))),
                 "retry_for" => options.setters.push(quote_spanned!(value.span()=> .retry_for(#value))),
                 "debounce_for" => {
@@ -112,6 +123,18 @@ impl Parse for Options {
             ));
         }
 
+        if options.unique_for && options.debounce_for {
+            return Err(syn::Error::new(
+                input.span(),
+                "unique_for cannot be combined with debounce_for",
+            ));
+        }
+        if options.unique_for != options.unique_via {
+            return Err(syn::Error::new(
+                input.span(),
+                "unique_for requires unique_via, and unique_via requires unique_for",
+            ));
+        }
         Ok(options)
     }
 }
@@ -193,6 +216,7 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
         .transpose()?;
     let middleware = middleware(ty, &implementation)?;
     let debounce_id = debounce_id(ty, &implementation, &options)?;
+    let unique_id = unique_id(ty, &implementation, &options)?;
 
     let items = options.items(ident);
 
@@ -205,6 +229,8 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
             #middleware
 
             #debounce_id
+
+            #unique_id
 
             async fn handle(self, __laravel_attempt: &::laravel::queue::Attempt) -> ::laravel::Result<()> {
                 #handle
@@ -270,6 +296,28 @@ fn debounce_id(ty: &Type, implementation: &ItemImpl, options: &Options) -> syn::
     Ok(Some(quote! {
         fn debounce_id(&self) -> ::std::string::String {
             let __laravel_id = <#ty>::debounce_id(self);
+            #id
+        }
+    }))
+}
+
+fn unique_id(ty: &Type, implementation: &ItemImpl, options: &Options) -> syn::Result<Option<TokenStream>> {
+    if !options.unique_for {
+        return Ok(None);
+    }
+    let method = borrowing_method(implementation, "unique_id")?;
+    let method = method.ok_or_else(|| {
+        syn::Error::new_spanned(
+            &implementation.self_ty,
+            "a unique job requires `fn unique_id(&self) -> String`",
+        )
+    })?;
+    let output = syntax::output_span(&method.sig);
+    let id = quote_spanned!(output=> <#ty>::unique_id(self));
+    Ok(Some(quote! {
+        const UNIQUE: bool = true;
+
+        fn unique_id(&self) -> ::std::string::String {
             #id
         }
     }))

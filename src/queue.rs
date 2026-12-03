@@ -68,6 +68,118 @@
 //! a fresh `retry_for`. When the retried job succeeds, its chain continues, and its batch stops
 //! counting it as failed. A retried job on an SQS FIFO queue gets a new deduplication ID.
 //!
+//! # Unique jobs
+//!
+//! Declare uniqueness on the job, not at individual dispatch sites. `#[job]` sets [`Job::UNIQUE`]
+//! automatically. Direct `Job` implementations must set that public constant and supply both
+//! uniqueness options plus `unique_id`; ordinary manual jobs leave the constant false and both
+//! options absent. Inconsistent new-dispatch snapshots return [`InvalidUniqueDeclaration`] before
+//! effects. Erased preflight uses static registration without reevaluating runtime options.
+//!
+//! The identity borrows the
+//! job at runtime, before encoding; include trusted tenant and business identifiers.
+//!
+//! ```no_run
+//! use laravel::queue::{job, DuplicateJob, Queueable};
+//!
+//! #[derive(Queueable)]
+//! struct RebuildProduct { tenant: i64, product: i64 }
+//!
+//! #[job(name = "products.rebuild", unique_for = 30.minutes(), unique_via = "queue_coordination")]
+//! impl RebuildProduct {
+//!     fn unique_id(&self) -> String {
+//!         format!("tenant:{}:product:{}", self.tenant, self.product)
+//!     }
+//!     async fn handle(self) {}
+//! }
+//!
+//! # async fn example() -> laravel::Result<()> {
+//! let job = RebuildProduct { tenant: 7, product: 42 };
+//! match job.dispatch().await {
+//!     Ok(id) => println!("Accepted dispatch {id}"),
+//!     Err(error) if error.is::<DuplicateJob>() => {},
+//!     Err(error) => return Err(error),
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! Configure a built-in database queue, the `redis` feature, a named built-in standalone Redis
+//! cache store with an explicit lock connection, and a stable `APP_KEY`. All dispatchers and
+//! workers must share the application name, cache prefix, key and coordination configuration.
+//! Unique TTLs must be positive and at most `i64::MAX / 2` milliseconds, matching the Redis lock
+//! primitive without clamping; the initial delay must be shorter than the TTL.
+//! Admission validates and pins the actual standalone lock handle. Live destination/database or
+//! Cluster rebinding fails closed; settlement never unlocks a replacement backend.
+//!
+//! ```no_run
+//! use laravel::config::{cache::RedisStore, redis::ConnectionConfig};
+//! laravel::Application::configure().with_config(|config, env| {
+//!     config.redis.add_connection("queue_locks", ConnectionConfig::new(env.require::<String>("QUEUE_LOCK_REDIS_URL")));
+//!     config.cache.add_store("queue_coordination", RedisStore::new().connection("queue_locks").lock_connection("queue_locks"));
+//! });
+//! ```
+//!
+//! Bulk, chains, batches, debounce, sync, discard, other queue backends, custom driver
+//! replacements and Redis Cluster coordination are rejected before dispatch effects.
+//!
+//! A duplicate returns [`DuplicateJob`], not a fabricated job ID. Inside a transaction, the ID
+//! only identifies held work: admission happens after commit, and its failure is an
+//! [`AfterCommitError`](crate::db::AfterCommitError). Rollback acquires nothing.
+//!
+//! Ownership survives retries and releases. Only confirmed native terminal settlement permits
+//! owner-checked release; native Lost/error, uncertain push, cancellation, unreadable payloads
+//! and process death retain ownership until its TTL. Expiry permits another admission even if
+//! old work still runs; this is neither cancellation nor an exactly-once guarantee.
+//!
+//! Unique terminal I/O has a separate five-second budget per stage; failed hooks use the shorter
+//! of that budget and the attempt timeout. Record/hook failure does not skip later cleanup.
+//! Native failure errors preserve both the initiating and unconfirmed settlement errors without
+//! unlocking. A timeout does not undo external effects. Confirmed deletion is not replayed when
+//! later cleanup fails. Deterministic native connection validation precedes acquisition; an
+//! uncertain INSERT retains ownership instead.
+//!
+//! Retained authenticated policy controls existing jobs even after their declaration changes.
+//! `queue:retry` acquires a fresh owner and retains the failed row on duplicate or uncertain
+//! push. If the push succeeds but forgetting the failed row fails, reconcile the reported
+//! partial outcome before retrying. Queue fakes simulate admission without Redis ownership;
+//! single-attempt job helpers do not test dispatch or native settlement.
+//!
+//! Unique jobs use envelope 2 with explicit model-data version 1 and requirement
+//! `unique-ownership-v1`; ordinary legacy jobs keep envelope 1 without reserved metadata.
+//! Retained policy authenticates that model selector and coordinator fingerprint. This standalone
+//! reader rejects model-data-v2 before restoration; support requires the separate identity engine.
+//! Unknown/null/contradictory requirements, bare unreleased V2 and earlier branch seals reject.
+//! Nested jobs/callbacks retain independent descriptors; callbacks never support ownership.
+//! Upgrade all readers before these writers and drain old callback execution, whose readers may
+//! ignore member metadata. Rollback readers must support every retained descriptor/seal generation.
+//! Replay validates and reseals under the same retained selector, never today's writer setting.
+//!
+//! The identity must borrow `self`:
+//!
+//! ```compile_fail
+//! use laravel::queue::{job, Queueable};
+//! #[derive(Queueable)]
+//! struct ConsumingIdentity;
+//! #[job(unique_for = 30.minutes(), unique_via = "queue_coordination")]
+//! impl ConsumingIdentity {
+//!     fn unique_id(self) -> String { "key".into() }
+//!     async fn handle(self) {}
+//! }
+//! ```
+//!
+//! Its result must be an owned `String`, not a borrowed string:
+//!
+//! ```compile_fail,E0308
+//! use laravel::queue::{job, Queueable};
+//! #[derive(Queueable)]
+//! struct BorrowedIdentity;
+//! #[job(unique_for = 30.minutes(), unique_via = "queue_coordination")]
+//! impl BorrowedIdentity {
+//!     fn unique_id(&self) -> &str { "key" }
+//!     async fn handle(self) {}
+//! }
+//! ```
+//!
 //! # Workers
 //!
 //! `queue:work` fails for the `sync` and `discard` connections. When a connection's backend is
@@ -94,11 +206,11 @@ pub use laravel_queue::queue::{__CallbackRegistration, __Registration, __queueab
 #[doc(inline)]
 pub use laravel_queue::queue::{
     Attempt, Batch, BatchId, Callback, CallbackList, Catch, ChainCatch, ChainDispatched, ConnectionDefinition, Driver,
-    Drivers, Failed, Finally, HEARTBEAT, IntoBatchJob, IntoBatchJobs, IntoJobs, IntoMiddleware, Job, JobId, JobList,
-    JobOptions, JobResult, JobTimedOut, JobTypes, LEASE, Middleware, MiddlewareGroup, MissingModels, Next,
-    ParseIdError, PendingBatch, PendingBulk, PendingChain, PendingDispatch, Pushed, PushedBatch, QueueFake,
-    QueueManager, QueueSizes, Queueable, Reservation, ReservedJob, Then, batch, bulk, callback, cancel_batch, chain,
-    dispatch, dispatch_sync, events, fake, find_batch, job, manager, middleware,
+    Drivers, DuplicateJob, Failed, Finally, HEARTBEAT, IntoBatchJob, IntoBatchJobs, IntoJobs, IntoMiddleware,
+    InvalidUniqueDeclaration, Job, JobId, JobList, JobOptions, JobResult, JobTimedOut, JobTypes, LEASE, Middleware,
+    MiddlewareGroup, MissingModels, Next, ParseIdError, PendingBatch, PendingBulk, PendingChain, PendingDispatch,
+    Pushed, PushedBatch, QueueFake, QueueManager, QueueSizes, Queueable, Reservation, ReservedJob, Then, batch, bulk,
+    callback, cancel_batch, chain, dispatch, dispatch_sync, events, fake, find_batch, job, manager, middleware,
 };
 
 /// Define a migration's `migrate` function to create the `database` queue driver's tables.

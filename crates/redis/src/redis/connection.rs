@@ -83,6 +83,45 @@ impl Connection {
         })))
     }
 
+    /// Stable standalone endpoint/database identity, without credentials or backend I/O.
+    /// Cloned handles keep this identity when their registry name is replaced.
+    #[doc(hidden)]
+    pub fn standalone_binding(&self) -> Option<String> {
+        let Target::Server(server) = &self.0.target else {
+            return None;
+        };
+        let info = server.client.get_connection_info();
+        let database = info.redis_settings().db();
+        let identity = match info.addr() {
+            ::redis::ConnectionAddr::Tcp(host, port) => serde_json::json!(["tcp", host, port, database]),
+            ::redis::ConnectionAddr::TcpTls {
+                host, port, insecure, ..
+            } => serde_json::json!(["tls", host, port, insecure, database]),
+            ::redis::ConnectionAddr::Unix(path) => {
+                serde_json::json!(["unix", path.as_os_str().as_encoded_bytes(), database])
+            }
+            _ => return None,
+        }
+        .to_string();
+        Some(crate::crypt::hmac::sign(
+            b"laravel.queue.unique.binding.v1",
+            [identity.as_bytes()],
+        ))
+    }
+
+    /// Whether this actual handle still selects the configured standalone endpoint/database.
+    /// Does not open a socket or compare/log credentials.
+    ///
+    /// # Errors
+    /// Returns an error when the reference configuration cannot be constructed.
+    #[doc(hidden)]
+    pub fn matches_standalone_binding(&self, config: &ConnectionConfig) -> Result<bool> {
+        let expected = Self::new(self.name(), config)?;
+        Ok(self
+            .standalone_binding()
+            .is_some_and(|binding| Some(binding) == expected.standalone_binding()))
+    }
+
     /// The connection's name.
     pub fn name(&self) -> &str {
         &self.0.name

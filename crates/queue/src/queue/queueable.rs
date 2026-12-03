@@ -40,6 +40,18 @@ pub trait Queueable: Send + Sync + Sized + 'static {
     /// Decode the value from its payload, reading each model's row from the database.
     #[doc(hidden)]
     fn __restore(stored: Value) -> impl Future<Output = Result<Self>> + Send;
+
+    /// Restore the explicitly selected model-data format, never the transport envelope version.
+    /// This reader implements legacy model keys only; identity-aware readers supply format 2.
+    #[doc(hidden)]
+    fn __restore_versioned(stored: Value, model_data_version: u32) -> impl Future<Output = Result<Self>> + Send {
+        async move {
+            if model_data_version != super::wire::LEGACY_MODEL_DATA_VERSION {
+                return Err(__undecodable("queued wire: unsupported model data version"));
+            }
+            Self::__restore(stored).await
+        }
+    }
 }
 
 /// How a derived `Queueable` decodes its fields: each takes its stored value, and model fields

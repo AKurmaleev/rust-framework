@@ -11,7 +11,10 @@ use super::database::{self, FailedJob};
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
 use super::job::__Registration;
 use super::payload::{ContextValues, Outcome, Payload, Place, Ran, unix_now};
-use super::{ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation};
+use super::{
+    ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager,
+    QueueManagerInternals as _, Reservation,
+};
 use crate::context::{Context, Internals};
 use crate::errors::panic;
 use crate::foundation::telemetry::untraced;
@@ -69,6 +72,13 @@ impl Worker {
             Ok(payload) => payload,
             Err(error) => return self.unreadable(&job, error, started).await,
         };
+        if let Some(policy) = &payload.unique {
+            let context = Context::expect("a unique queue worker");
+            let manager = QueueManager::of(context.services());
+            if let Err(error) = manager.preflight_unique(&self.connection, policy, Duration::ZERO) {
+                return self.unreadable(&job, error, started).await;
+            }
+        }
         let options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
             .unwrap_or_default();
@@ -322,7 +332,24 @@ impl Run<'_> {
     }
 
     async fn delete(&self, outcome: JobOutcome) -> Result<JobOutcome> {
-        self.worker.finish(self.job.delete().instrument(untraced()).await?);
+        let native = if self.payload.unique.is_some() {
+            super::unique::bounded(
+                super::unique::FinalizationStage::NativeDelete,
+                self.job.delete().instrument(untraced()),
+            )
+            .await?
+        } else {
+            self.job.delete().instrument(untraced()).await?
+        };
+        self.worker.finish(native);
+        if native == Reservation::Held
+            && let Some(policy) = &self.payload.unique
+        {
+            policy
+                .release()
+                .await
+                .map_err(|error| super::unique::UniqueError::Cleanup { native, error })?;
+        }
 
         Ok(outcome)
     }
@@ -349,9 +376,104 @@ impl Run<'_> {
         }
     }
 
+    async fn finalize_unique(
+        &self,
+        native: Failed,
+        primary: Error,
+        context: Option<&ContextValues>,
+    ) -> Result<JobOutcome> {
+        let mut secondary = Vec::new();
+        #[cfg(feature = "database")]
+        if native == Failed::Removed
+            && let Some(failed) = &self.worker.failed
+        {
+            let record = FailedJob {
+                id: self.payload.id,
+                connection: self.worker.connection.clone(),
+                queue: self.job.queue().to_owned(),
+                payload: self.job.payload().to_owned(),
+                error: primary.to_string(),
+                failed_at: crate::clock::system_timestamp(),
+            };
+            if let Err(error) =
+                super::unique::bounded(super::unique::FinalizationStage::FailedRecord, failed.record(&record)).await
+            {
+                secondary.push(error);
+            }
+        }
+        match tokio::time::timeout(
+            self.timeout.min(super::unique::FINALIZATION_BUDGET),
+            self.payload.checked_failed_hook(self.place, &primary, context),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => secondary.push(error),
+            Err(_) => secondary.push(
+                super::unique::UniqueError::FinalizationTimeout {
+                    stage: super::unique::FinalizationStage::FailureHook,
+                }
+                .into(),
+            ),
+        }
+        if let Some(policy) = &self.payload.unique
+            && let Err(error) = policy.release().await
+        {
+            secondary.push(error);
+        }
+        if let Err(error) = super::unique::bounded(
+            super::unique::FinalizationStage::Notification,
+            self.payload.in_context_with(context, async {
+                emit(JobFailed {
+                    job: info(self.payload, self.place),
+                    error: primary.clone(),
+                })
+                .await;
+                Context::expect("a failed unique job").report_rendered(&primary);
+                Ok(())
+            }),
+        )
+        .await
+        {
+            secondary.push(error);
+        }
+        if !secondary.is_empty() {
+            return Err(super::unique::UniqueError::Finalization {
+                native,
+                primary,
+                secondary,
+            }
+            .into());
+        }
+        Ok(JobOutcome::Failed)
+    }
+
     async fn fail(&self, error: Error, context: Option<&ContextValues>) -> Result<JobOutcome> {
         let (job, payload, place) = (self.job, self.payload, self.place);
-        match job.fail(&error).instrument(untraced()).await? {
+        let settlement = if payload.unique.is_some() {
+            super::unique::bounded(
+                super::unique::FinalizationStage::NativeFailure,
+                job.fail(&error).instrument(untraced()),
+            )
+            .await
+        } else {
+            job.fail(&error).instrument(untraced()).await
+        };
+        let native = match settlement {
+            Ok(native) => native,
+            Err(settlement) if payload.unique.is_some() => {
+                return Err(super::unique::UniqueError::NativeUnconfirmed {
+                    primary: error,
+                    settlement,
+                }
+                .into());
+            }
+            Err(settlement) => return Err(settlement),
+        };
+        if payload.unique.is_some() && native != Failed::Lost {
+            return self.finalize_unique(native, error, context).await;
+        }
+        match native {
             Failed::Lost => {
                 self.worker.finish(Reservation::Lost);
                 return Ok(JobOutcome::Failed);
@@ -378,6 +500,9 @@ impl Run<'_> {
             })
             .await;
 
+        if let Some(policy) = &payload.unique {
+            policy.release().await?;
+        }
         Ok(JobOutcome::Failed)
     }
 }

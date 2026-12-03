@@ -35,6 +35,23 @@ impl Jobs {
     }
 }
 
+pub(super) fn prepare_unique_push(
+    database: &DatabaseManager,
+    config: &DatabaseQueue,
+    queue: &str,
+    delay: Duration,
+) -> Result<super::PreparedUniquePush> {
+    let table = connection(database, config.connection.as_deref())?.table(config.table.as_str());
+    let queue = queue.to_owned();
+    Ok(Box::new(move |payload| {
+        Box::pin(async move {
+            let now = system_timestamp();
+            table.insert(job(&queue, payload, later(now, delay), now)).await?;
+            Ok(())
+        })
+    }))
+}
+
 impl Driver for Jobs {
     type Job = Reserved;
 

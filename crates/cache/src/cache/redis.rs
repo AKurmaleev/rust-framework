@@ -13,6 +13,7 @@ pub(super) struct RedisStore {
     redis: Arc<RedisManager>,
     connection: String,
     lock_connection: String,
+    pinned_lock: Option<Connection>,
 }
 
 static INCREMENT: LazyLock<Script> = LazyLock::new(|| {
@@ -60,6 +61,14 @@ impl RedisStore {
             redis,
             connection: config.connection.clone(),
             lock_connection: config.lock_connection.clone(),
+            pinned_lock: None,
+        }
+    }
+
+    pub(super) fn with_unique_lock(redis: Arc<RedisManager>, config: &RedisStoreConfig, lock: Connection) -> Self {
+        Self {
+            pinned_lock: Some(lock),
+            ..Self::new(redis, config)
         }
     }
 
@@ -68,7 +77,10 @@ impl RedisStore {
     }
 
     fn lock_connection(&self) -> Result<Connection> {
-        self.redis.connection(&self.lock_connection)
+        match &self.pinned_lock {
+            Some(connection) => Ok(connection.clone()),
+            None => self.redis.connection(&self.lock_connection),
+        }
     }
 
     fn failed(&self) -> impl FnOnce(RedisError) -> Error + '_ {

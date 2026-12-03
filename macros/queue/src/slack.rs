@@ -188,6 +188,12 @@ fn pieces(format: &LitStr) -> syn::Result<Vec<Piece>> {
 pub(crate) fn expand_action(options: Options, implementation: ItemImpl) -> syn::Result<TokenStream> {
     let ident = syntax::inherent_impl(&implementation, "action")?;
     let ty = &implementation.self_ty;
+    if options.unique_for {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "unique_for applies to ordinary jobs, not Slack actions",
+        ));
+    }
     if options.debounce_for {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),

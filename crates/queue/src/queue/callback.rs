@@ -56,6 +56,31 @@ pub trait Finally: Callback {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodedCallback {
+    #[serde(
+        default = "super::wire::legacy_envelope_version",
+        skip_serializing_if = "super::wire::is_legacy_envelope_version"
+    )]
+    pub(crate) version: u32,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) model_data_version: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::requirements",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) required_capabilities: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) unique: Option<super::wire::IgnoredMetadata>,
+    #[serde(flatten, skip_serializing)]
+    pub(crate) unknown_fields: super::wire::UnknownFields,
     pub(crate) callback: String,
     pub(crate) data: Value,
     #[serde(skip)]
@@ -76,11 +101,30 @@ impl EncodedCallback {
         let mut rows = ModelRows::new();
         let data = super::queueable::store("callback", C::NAME, &callback, &mut rows)?;
 
+        let (version, model_data_version, required_capabilities) =
+            super::wire::for_write(super::wire::LEGACY_MODEL_DATA_VERSION, false);
         Ok(Self {
+            version,
+            model_data_version,
+            required_capabilities,
+            unique: None,
+            unknown_fields: super::wire::UnknownFields::default(),
             callback: C::NAME.to_owned(),
             data,
             dispatched: Dispatched::new(rows),
         })
+    }
+
+    pub(crate) fn model_data_version(&self) -> Result<u32> {
+        self.unknown_fields.check(self.version)?;
+        super::wire::check_format(
+            self.version,
+            self.model_data_version,
+            self.required_capabilities.as_deref(),
+            self.unique.is_some(),
+            super::SUPPORTED_WIRE_CAPABILITIES,
+            false,
+        )
     }
 
     pub(crate) async fn call(&self, point: Point<'_>, context: &Context) {
@@ -96,8 +140,9 @@ impl EncodedCallback {
     ///
     /// Fails when the callback isn't registered, fails to decode, returns an error, or panics.
     pub async fn run(&self, point: Point<'_>) -> Result<()> {
+        let model_data_version = self.model_data_version()?;
         let called = match registry().get(self.callback.as_str()) {
-            Some(registration) => registration.call(self.data.clone(), point),
+            Some(registration) => registration.call(model_data_version, self.data.clone(), point),
             None => Err(crate::error::fail(format!(
                 "no callback named `{}` is registered: was it renamed, or removed, after it was dispatched?",
                 self.callback
@@ -123,8 +168,8 @@ impl<'a> std::fmt::Debug for Point<'a> {
     }
 }
 
-type OnBatch = for<'a> fn(Value, &'a Batch) -> BoxFuture<'a, Result<()>>;
-type OnCatch = for<'a> fn(Value, Option<&'a Batch>, &'a Error) -> BoxFuture<'a, Result<()>>;
+type OnBatch = for<'a> fn(u32, Value, &'a Batch) -> BoxFuture<'a, Result<()>>;
+type OnCatch = for<'a> fn(u32, Value, Option<&'a Batch>, &'a Error) -> BoxFuture<'a, Result<()>>;
 
 /// A callback type that a batch or chain can call by name, registered by
 /// [`#[callback]`](macro@super::callback).
@@ -168,11 +213,17 @@ impl __CallbackRegistration {
         self
     }
 
-    fn call<'a>(&self, data: Value, point: Point<'a>) -> Result<BoxFuture<'a, Result<()>>> {
+    fn call<'a>(&self, model_data_version: u32, data: Value, point: Point<'a>) -> Result<BoxFuture<'a, Result<()>>> {
         let (method, called) = match point {
-            Point::Then(batch) => ("then", self.then.map(|then| then(data, batch))),
-            Point::Catch(batch, error) => ("catch", self.catch.map(|catch| catch(data, batch, error))),
-            Point::Finally(batch) => ("finally", self.finally.map(|finally| finally(data, batch))),
+            Point::Then(batch) => ("then", self.then.map(|then| then(model_data_version, data, batch))),
+            Point::Catch(batch, error) => (
+                "catch",
+                self.catch.map(|catch| catch(model_data_version, data, batch, error)),
+            ),
+            Point::Finally(batch) => (
+                "finally",
+                self.finally.map(|finally| finally(model_data_version, data, batch)),
+            ),
         };
 
         called.ok_or_else(|| crate::error::fail(format!("the callback `{}` has no `{method}` method", self.name)))
@@ -181,27 +232,32 @@ impl __CallbackRegistration {
 
 inventory::collect!(__CallbackRegistration);
 
-fn then<C: Then>(data: Value, batch: &Batch) -> BoxFuture<'_, Result<()>> {
+fn then<C: Then>(model_data_version: u32, data: Value, batch: &Batch) -> BoxFuture<'_, Result<()>> {
     Box::pin(async move {
-        match restore_unless_missing::<C>(data).await? {
+        match restore_unless_missing::<C>(model_data_version, data).await? {
             Some(callback) => callback.then(batch).await,
             None => Ok(()),
         }
     })
 }
 
-fn catch<'a, C: Catch>(data: Value, batch: Option<&'a Batch>, error: &'a Error) -> BoxFuture<'a, Result<()>> {
+fn catch<'a, C: Catch>(
+    model_data_version: u32,
+    data: Value,
+    batch: Option<&'a Batch>,
+    error: &'a Error,
+) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        match restore_unless_missing::<C>(data).await? {
+        match restore_unless_missing::<C>(model_data_version, data).await? {
             Some(callback) => callback.catch(batch, error).await,
             None => Ok(()),
         }
     })
 }
 
-fn finally<C: Finally>(data: Value, batch: &Batch) -> BoxFuture<'_, Result<()>> {
+fn finally<C: Finally>(model_data_version: u32, data: Value, batch: &Batch) -> BoxFuture<'_, Result<()>> {
     Box::pin(async move {
-        match restore_unless_missing::<C>(data).await? {
+        match restore_unless_missing::<C>(model_data_version, data).await? {
             Some(callback) => callback.finally(batch).await,
             None => Ok(()),
         }
@@ -210,8 +266,8 @@ fn finally<C: Finally>(data: Value, batch: &Batch) -> BoxFuture<'_, Result<()>> 
 
 /// Restore the callback, or return `None` to skip it when one of its models' rows is gone and it
 /// doesn't ask to fail.
-async fn restore_unless_missing<C: Callback>(data: Value) -> Result<Option<C>> {
-    match restore::<C>(data).await {
+async fn restore_unless_missing<C: Callback>(model_data_version: u32, data: Value) -> Result<Option<C>> {
+    match restore::<C>(model_data_version, data).await {
         Ok(callback) => Ok(Some(callback)),
         Err(error) if error.is::<MissingModels>() && !C::FAIL_WHEN_MISSING_MODELS => {
             crate::foundation::telemetry::logging(
@@ -225,8 +281,8 @@ async fn restore_unless_missing<C: Callback>(data: Value) -> Result<Option<C>> {
     }
 }
 
-pub(crate) async fn restore<C: Callback>(data: Value) -> Result<C> {
-    C::__restore(data)
+pub(crate) async fn restore<C: Callback>(model_data_version: u32, data: Value) -> Result<C> {
+    C::__restore_versioned(data, model_data_version)
         .await
         .map_err(|error| super::queueable::restore_error("callback", C::NAME, error))
 }

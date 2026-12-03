@@ -151,7 +151,10 @@ impl Attempt {
     ///
     /// If a job can't be encoded, this calls [`fail`](Self::fail) with the encoding error.
     pub fn prepend_to_chain<Kind>(&self, jobs: impl IntoJobs<Kind>) {
-        match jobs.into_links() {
+        match jobs.into_links().and_then(|links| {
+            super::unique::reject_links(&links)?;
+            Ok(links)
+        }) {
             Ok(links) => {
                 self.effects().chain.splice(0..0, links);
             }
@@ -166,7 +169,10 @@ impl Attempt {
     ///
     /// If a job can't be encoded, this calls [`fail`](Self::fail) with the encoding error.
     pub fn append_to_chain<Kind>(&self, jobs: impl IntoJobs<Kind>) {
-        match jobs.into_links() {
+        match jobs.into_links().and_then(|links| {
+            super::unique::reject_links(&links)?;
+            Ok(links)
+        }) {
             Ok(links) => self.effects().chain.extend(links),
             Err(error) => self.fail(error),
         }
@@ -196,7 +202,12 @@ impl Attempt {
             return;
         }
 
-        match jobs.into_chains() {
+        match jobs.into_chains().and_then(|chains| {
+            for chain in &chains {
+                super::unique::reject_links(&chain.jobs)?;
+            }
+            Ok(chains)
+        }) {
             Ok(chains) => self.effects().batch.added.extend(chains),
             Err(error) => self.fail(error),
         }

@@ -149,8 +149,15 @@ async fn retry_from_cloud(manager: &QueueManager, url: &str, console: &mut Conso
 }
 
 pub(super) async fn retry_job(manager: &QueueManager, failed: &Failed, job: &FailedJob) -> Result<()> {
+    let unique = Payload::decode(&job.payload)?.unique.is_some();
     requeue(manager, &job.connection, &job.queue, &job.payload).await?;
-    failed.forget(job.id).await.map(drop)
+    failed.forget(job.id).await.map(drop).map_err(|error| {
+        if unique {
+            super::super::unique::UniqueError::ReplayCleanup { id: job.id, error }.into()
+        } else {
+            error
+        }
+    })
 }
 
 pub(super) async fn retry_and_report(
@@ -177,10 +184,27 @@ fn report_retry(id: impl std::fmt::Display, retried: &Result<()>, console: &mut 
 /// Push a failed job's payload back to its queue as though it were just dispatched.
 async fn requeue(manager: &QueueManager, connection: &str, queue: &str, payload: &str) -> Result<()> {
     let mut payload = Payload::decode(payload)?;
+    let model_data_version = payload.model_data_version()?;
     payload.dispatched_at = unix_now();
     payload.deduplication_id = None;
+    let prepared = if let Some(policy) = &mut payload.unique {
+        manager.preflight_unique(connection, policy, Duration::ZERO)?;
+        let push = manager.prepare_unique_push(connection, queue, Duration::ZERO)?;
+        policy.owner = None;
+        policy.acquire(payload.id, model_data_version).await?;
+        Some(push)
+    } else {
+        None
+    };
 
-    manager.push(connection, queue, &payload, Duration::ZERO).await
+    let pushed = match prepared {
+        Some(push) => push(payload.encode()?).await,
+        None => manager.push(connection, queue, &payload, Duration::ZERO).await,
+    };
+    pushed.map_err(|error| match &payload.unique {
+        Some(policy) => policy.uncertain(error),
+        None => error,
+    })
 }
 
 /// Delete a failed queue job.

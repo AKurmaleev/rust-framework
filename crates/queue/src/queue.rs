@@ -28,6 +28,10 @@ mod queueable;
 mod redis;
 #[cfg(feature = "sqs")]
 mod sqs;
+mod unique;
+mod wire;
+
+const SUPPORTED_WIRE_CAPABILITIES: &[&str] = &[wire::UNIQUE_OWNERSHIP_V1];
 mod worker;
 
 #[cfg(feature = "redis")]
@@ -41,6 +45,7 @@ use std::time::Duration;
 use crate::Result;
 use crate::config::queue::{ConnectionConfig, FailedJobs, Queue as QueueConfig};
 use crate::container::{self, Container, Inject, LazyDriver, Services};
+use crate::context::Internals as _;
 
 pub use self::attempt::Attempt;
 pub use self::batch::{Batch, BatchId, IntoBatchJob, IntoBatchJobs, PendingBatch, cancel_batch, find_batch};
@@ -67,7 +72,9 @@ pub use self::fake::{CallbackList, JobList, JobTypes, Pushed, PushedBatch, Queue
 pub use self::job::__Registration;
 #[doc(hidden)]
 pub use self::job::duplicate_names;
-pub use self::job::{Job, JobId, JobOptions, JobResult, JobTimedOut, ParseIdError};
+pub use self::job::{
+    DuplicateJob, InvalidUniqueDeclaration, Job, JobId, JobOptions, JobResult, JobTimedOut, ParseIdError,
+};
 pub use self::middleware::{IntoMiddleware, Middleware, MiddlewareGroup, Next};
 #[doc(hidden)]
 pub use self::payload::{Outcome, Payload, Place, Ran};
@@ -309,6 +316,7 @@ pub use laravel_rust_queue_macros::queue_callback as callback;
 
 /// A connection whose driver its factory creates on first use.
 type LazyConnection = LazyDriver<ConnectionDefinition, Arc<dyn ErasedDriver>>;
+type PreparedUniquePush = Box<dyn FnOnce(String) -> futures_util::future::BoxFuture<'static, Result<()>> + Send>;
 
 /// The application's queue connections, by name.
 ///
@@ -429,7 +437,46 @@ impl QueueManager {
         Ok(if self.testing { &self.config.default } else { connection })
     }
 
+    fn preflight_unique(&self, connection: &str, policy: &unique::Policy, delay: Duration) -> Result<()> {
+        if !matches!(self.connection(connection)?, ConnectionConfig::Database(_))
+            || !matches!(
+                self.connection(self.target(connection)?)?,
+                ConnectionConfig::Database(_)
+            )
+            || self.drivers.0.contains_key("database")
+        {
+            return Err(unique::UniqueError::Unsupported("this queue backend").into());
+        }
+        if delay >= Duration::from_millis(policy.ttl_ms) {
+            return Err(unique::UniqueError::Invalid("initial delay must be shorter than the ownership TTL").into());
+        }
+        if crate::context::Context::expect("unique dispatch").config().cache.prefix != policy.namespace {
+            return Err(unique::UniqueError::Invalid("retained namespace changed").into());
+        }
+        let (_, binding) = crate::cache::manager().unique_lock_binding(&policy.store)?;
+        policy.check_binding(&binding)?;
+        Ok(())
+    }
+
+    fn prepare_unique_push(&self, connection: &str, queue: &str, delay: Duration) -> Result<PreparedUniquePush> {
+        #[cfg(feature = "database")]
+        if let ConnectionConfig::Database(config) = self.connection(self.target(connection)?)? {
+            let database = database::manager(&self.services)?;
+            return database::prepare_unique_push(&database, config, queue, delay);
+        }
+        let _ = (connection, queue, delay);
+        Err(unique::UniqueError::Unsupported("this queue backend").into())
+    }
+
     async fn push(&self, connection: &str, queue: &str, payload: &Payload, delay: Duration) -> Result<()> {
+        let model_data_version = payload.model_data_version()?;
+        if let Some(policy) = &payload.unique {
+            self.preflight_unique(connection, policy, delay)?;
+            policy.validate(&payload.job, payload.id, model_data_version)?;
+            if policy.owner.is_none() {
+                return Err(unique::UniqueError::Invalid("a unique payload requires admission before pushing").into());
+            }
+        }
         let connection = self.target(connection)?;
         match self.connection(connection)? {
             ConnectionConfig::Discard => Ok(()),
@@ -444,6 +491,12 @@ impl QueueManager {
     }
 
     pub(crate) async fn bulk(&self, connection: &str, queue: &str, payloads: &[Payload]) -> Result<()> {
+        for payload in payloads {
+            payload.model_data_version()?;
+        }
+        if payloads.iter().any(|payload| payload.unique.is_some()) {
+            return Err(unique::UniqueError::Unsupported("bulk dispatch").into());
+        }
         let connection = self.target(connection)?;
         if matches!(self.connection(connection)?, ConnectionConfig::Discard) {
             return Ok(());

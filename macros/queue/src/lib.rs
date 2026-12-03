@@ -13,6 +13,8 @@
 mod event;
 mod job;
 mod job_middleware;
+#[cfg(test)]
+mod job_uniqueness_tests;
 mod listener;
 mod mailable;
 mod notification;

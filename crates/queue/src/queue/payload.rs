@@ -17,11 +17,23 @@ use crate::context::{Context, Internals, Values};
 use crate::errors::panic;
 use crate::{Error, Result};
 
-const VERSION: u32 = 1;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub(crate) version: u32,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) model_data_version: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::requirements",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) required_capabilities: Option<Vec<String>>,
+    #[serde(flatten, skip_serializing)]
+    pub(crate) unknown_fields: super::wire::UnknownFields,
     pub(crate) id: JobId,
     pub(crate) job: String,
     /// What `queue:work` and `queue:failed` call the job, when the job's name doesn't say, such
@@ -29,6 +41,12 @@ pub struct Payload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_name: Option<String>,
     pub(crate) data: Value,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) unique: Option<Box<super::unique::Policy>>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) context: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
@@ -48,6 +66,9 @@ pub struct Payload {
     #[cfg(feature = "opentelemetry")]
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub(crate) trace: std::collections::HashMap<String, String>,
+    #[cfg(not(feature = "opentelemetry"))]
+    #[serde(default, deserialize_with = "super::wire::present", skip_serializing)]
+    pub(crate) trace: Option<super::wire::IgnoredMetadata>,
     /// The job's models as they were dispatched, which a queue fake's assertions read.
     #[serde(skip)]
     pub(crate) dispatched: Dispatched,
@@ -88,11 +109,15 @@ pub struct Place<'a> {
 impl Payload {
     pub fn new(job: EncodedJob, values: &Values) -> Self {
         Self {
-            version: VERSION,
+            version: job.version,
+            model_data_version: job.model_data_version,
+            required_capabilities: job.required_capabilities,
+            unknown_fields: job.unknown_fields,
             id: job.id,
             job: job.job,
             display_name: None,
             data: job.data,
+            unique: job.unique,
             context: values.logged.clone(),
             hidden_context: values.hidden().clone(),
             dispatched_at: unix_now(),
@@ -103,20 +128,66 @@ impl Payload {
             batch: None,
             #[cfg(feature = "opentelemetry")]
             trace: crate::foundation::telemetry::job_trace(&tracing::Span::current()),
+            #[cfg(not(feature = "opentelemetry"))]
+            trace: None,
             dispatched: job.dispatched,
         }
     }
 
+    pub(crate) fn model_data_version(&self) -> Result<u32> {
+        self.unknown_fields.check(self.version)?;
+        let model_data_version = super::wire::check_format(
+            self.version,
+            self.model_data_version,
+            self.required_capabilities.as_deref(),
+            self.unique.is_some(),
+            super::SUPPORTED_WIRE_CAPABILITIES,
+            true,
+        )?;
+        self.chain.check_wire()?;
+        Ok(model_data_version)
+    }
+
     pub(crate) fn encode(&self) -> Result<String> {
+        self.model_data_version()?;
         serde_json::to_string(self).map_err(|error| crate::error::fail(format!("a job couldn't be encoded: {error}")))
     }
 
     pub(crate) fn decode(payload: &str) -> Result<Self> {
-        serde_json::from_str(payload)
-            .map_err(|error| crate::error::fail(format!("a queued job couldn't be read: {error}")))
+        let decoded: Self = serde_json::from_str(payload)
+            .map_err(|error| crate::error::fail(format!("a queued job couldn't be read: {error}")))?;
+        decoded.checked_model_data_version()?;
+        Ok(decoded)
+    }
+
+    fn checked_model_data_version(&self) -> Result<u32> {
+        let model_data_version = self.model_data_version()?;
+        super::unique::reject_links(&self.chain.jobs)?;
+        if self.unique.is_none() && __Registration::find(&self.job).is_ok_and(|registered| registered.requires_unique())
+        {
+            return Err(super::unique::UniqueError::Invalid(
+                "this job requires retained uniqueness policy; drain legacy jobs before enabling uniqueness",
+            )
+            .into());
+        }
+        if let Some(policy) = &self.unique {
+            if !self.chain.is_empty() || self.batch.is_some() || self.debounce_id.is_some() {
+                return Err(
+                    super::unique::UniqueError::Unsupported("retained chain, batch or debounce composition").into(),
+                );
+            }
+            policy.validate(&self.job, self.id, model_data_version)?;
+            if policy.owner.is_none() {
+                return Err(super::unique::UniqueError::Invalid("format 2 requires an admitted owner").into());
+            }
+        }
+        Ok(model_data_version)
     }
 
     pub(crate) async fn attempt(&self, place: Place<'_>) -> Ran {
+        if let Err(error) = self.checked_model_data_version() {
+            return Ran::failed(error);
+        }
         let cancelled = match self.batch {
             Some(id) => self.in_context(batch::is_cancelled(id)).await,
             None => Ok(false),
@@ -130,12 +201,10 @@ impl Payload {
     }
 
     pub async fn run(&self, place: Place<'_>) -> Ran {
-        if self.version != VERSION {
-            return Ran::failed(crate::error::fail(format!(
-                "the job `{}` was queued in payload format {}, which this application can't read",
-                self.job, self.version
-            )));
-        }
+        let model_data_version = match self.checked_model_data_version() {
+            Ok(version) => version,
+            Err(error) => return Ran::failed(error),
+        };
 
         self.in_context(async {
             let registered = match __Registration::find(&self.job) {
@@ -146,10 +215,11 @@ impl Payload {
                 return Ran::ended(Outcome::Debounced);
             }
             let attempt = Arc::new(Attempt::new(self, registered.name(), place));
-            let handle = match panic::catch(registered.run(self.data.clone(), Arc::clone(&attempt))).await {
-                Ok(handle) => handle,
-                Err(error) => return Ran::ended(unrestorable(registered, error)),
-            };
+            let handle =
+                match panic::catch(registered.run(model_data_version, self.data.clone(), Arc::clone(&attempt))).await {
+                    Ok(handle) => handle,
+                    Err(error) => return Ran::ended(unrestorable(registered, error)),
+                };
             let result = panic::catch(handle).await;
             let Effects {
                 requested,
@@ -189,6 +259,11 @@ impl Payload {
         mut changes: BatchChanges,
         context: Option<&ContextValues>,
     ) -> Result<()> {
+        self.checked_model_data_version()?;
+        chain.check_wire()?;
+        if self.unique.is_some() && (!chain.is_empty() || !changes.added.is_empty()) {
+            return Err(super::unique::UniqueError::Unsupported("dynamic chain or batch composition").into());
+        }
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
             Outcome::Skipped | Outcome::Debounced | Outcome::MissingModels => Some(Ended::Skipped),
@@ -224,6 +299,7 @@ impl Payload {
     }
 
     pub(crate) async fn run_once(&self, connection: &str, queue: &str) -> Result<()> {
+        self.checked_model_data_version()?;
         let place = Place {
             connection,
             queue,
@@ -281,7 +357,34 @@ impl Payload {
         )
     }
 
+    pub(crate) async fn checked_failed_hook(
+        &self,
+        place: Place<'_>,
+        error: &Error,
+        values: Option<&ContextValues>,
+    ) -> Result<()> {
+        let model_data_version = self.checked_model_data_version()?;
+        if is_unrestorable(error) {
+            return Ok(());
+        }
+        let registered = __Registration::find(&self.job)?;
+        self.in_context_with(values, async {
+            let attempt = Attempt::new(self, registered.name(), place);
+            let failed =
+                panic::catch(registered.failed(model_data_version, self.data.clone(), error, &attempt)).await?;
+            panic::catch(failed).await
+        })
+        .await
+    }
+
     pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&ContextValues>) {
+        let model_data_version = match self.checked_model_data_version() {
+            Ok(version) => version,
+            Err(error) => {
+                self.report(error, values).await;
+                return;
+            }
+        };
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -308,11 +411,12 @@ impl Payload {
         self.in_context_with(values, async {
             let attempt = Attempt::new(self, registered.name(), place);
             // A job that couldn't be restored to run has already reported why...
-            let failed = match panic::catch(registered.failed(self.data.clone(), error, &attempt)).await {
-                Ok(failed) => panic::catch(failed).await,
-                Err(_) if is_unrestorable(error) => Ok(()),
-                Err(restoring) => Err(restoring),
-            };
+            let failed =
+                match panic::catch(registered.failed(model_data_version, self.data.clone(), error, &attempt)).await {
+                    Ok(failed) => panic::catch(failed).await,
+                    Err(_) if is_unrestorable(error) => Ok(()),
+                    Err(restoring) => Err(restoring),
+                };
             if let Err(error) = failed {
                 Context::expect("a failed job's hook").report(error);
             }
@@ -388,4 +492,89 @@ pub(crate) fn unix_now() -> i64 {
         .unwrap_or_default();
 
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &str = r#"{"version":1,"id":"00000000-0000-4000-8000-000000000001","job":"protocol.ordinary","data":{"product":{"connection":"ordinary-key-component","key":42}},"dispatched_at":0}"#;
+    const IDENTITY: &str = r#"{"version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"id":"00000000-0000-4000-8000-000000000001","job":"protocol.ordinary","data":{},"dispatched_at":0}"#;
+
+    #[test]
+    fn golden_legacy_roundtrips_and_identity_is_unsupported_not_inferred() {
+        let legacy = Payload::decode(LEGACY).unwrap();
+        assert_eq!(legacy.model_data_version().unwrap(), 1);
+        assert_eq!(legacy.encode().unwrap(), LEGACY);
+        assert!(
+            Payload::decode(IDENTITY)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported required capability")
+        );
+        let unknown = format!(
+            "{},\"unrelated\":{{\"nested\":null}}}}",
+            LEGACY.strip_suffix('}').unwrap()
+        );
+        assert_eq!(Payload::decode(&unknown).unwrap().encode().unwrap(), LEGACY);
+    }
+
+    #[test]
+    fn original_carrier_json_rejects_duplicate_reserved_fields_and_nulls() {
+        for field in [
+            r#""version":1"#,
+            r#""model_data_version":1,"model_data_version":1"#,
+            r#""required_capabilities":["unique-ownership-v1"],"required_capabilities":["unique-ownership-v1"]"#,
+            r#""unique":null"#,
+        ] {
+            let raw = format!("{},{field}}}", LEGACY.strip_suffix('}').unwrap());
+            assert!(Payload::decode(&raw).is_err(), "{field}");
+        }
+        for field in [r#""model_data_version":null"#, r#""required_capabilities":null"#] {
+            let raw = format!("{},{field}}}", LEGACY.strip_suffix('}').unwrap());
+            assert!(Payload::decode(&raw).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn guarded_batch_links_preserve_legacy_metadata_without_job_fallback() {
+        let raw = r#"{"batch":{"id":"00000000-0000-4000-8000-000000000002","jobs":[],"options":{}},"ordinary_metadata":{"nested":null}}"#;
+        let link: super::super::chain::Link = serde_json::from_str(raw).unwrap();
+        assert!(matches!(link, super::super::chain::Link::Batch { .. }));
+        let malformed = raw.replace("\"ordinary_metadata\"", "\"job\"");
+        assert!(serde_json::from_str::<super::super::chain::Link>(&malformed).is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_run_attempt_and_callback_cannot_bypass_model_capability_guard() {
+        let raw = IDENTITY.replace(
+            "\"dispatched_at\":0",
+            "\"dispatched_at\":0,\"batch\":\"00000000-0000-4000-8000-000000000002\"",
+        );
+        let payload: Payload = serde_json::from_str(&raw).unwrap();
+        let place = Place {
+            connection: "not-opened",
+            queue: "not-opened",
+            number: 1,
+        };
+        assert!(matches!(
+            payload.attempt(place).await.outcome,
+            Outcome::Failed { retry: false, .. }
+        ));
+        assert!(matches!(
+            payload.run(place).await.outcome,
+            Outcome::Failed { retry: false, .. }
+        ));
+        assert!(payload.run_once("not-opened", "not-opened").await.is_err());
+        let callback: super::super::callback::EncodedCallback = serde_json::from_str(r#"{"version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"callback":"not-looked-up","data":{}}"#).unwrap();
+        let error = crate::error::fail("callback fixture");
+        assert!(
+            callback
+                .run(super::super::callback::Point::Catch(None, &error))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("queued wire")
+        );
+    }
 }

@@ -18,6 +18,7 @@
     - [Synchronous dispatching](#synchronous-dispatching)
     - [Dispatching jobs in bulk](#dispatching-jobs-in-bulk)
     - [Debounced jobs](#debounced-jobs)
+    - [Unique jobs](#unique-jobs)
 - [Retries and timeouts](#job-options)
     - [Limiting errors](#limiting-errors)
 - [Inside a job](#inside-a-job)
@@ -580,6 +581,112 @@ If edits arrive continuously, each dispatch would reset the window indefinitely.
 ```
 
 Laravel tracks debounce state in your default [cache](cache.md) store, so make sure you use a shared store such as `database` or `redis`. Because the `sync` connection executes jobs immediately, it does not debounce dispatches.
+
+<a name="unique-jobs"></a>
+### Unique jobs
+
+Declare uniqueness when repeated dispatches of the same trusted business operation should admit at most one job until terminal settlement or a finite lifetime expires:
+
+```rust
+use laravel::queue::{job, Queueable};
+
+#[derive(Queueable)]
+pub struct RebuildProduct {
+    pub tenant: i64,
+    pub product: i64,
+}
+
+#[job(
+    name = "products.rebuild",
+    unique_for = 30.minutes(),
+    unique_via = "queue_coordination",
+)]
+impl RebuildProduct {
+    fn unique_id(&self) -> String {
+        format!("tenant:{}:product:{}", self.tenant, self.product)
+    }
+
+    async fn handle(self) {}
+}
+```
+
+The attribute automatically applies to generated `dispatch`, `queue::dispatch`, and the scheduler's borrowed dispatch. Prefer the attribute. A direct `Job` implementation must declare the public static `const UNIQUE: bool = true`, provide both `JobOptions::unique_for` and `unique_via` in its runtime options snapshot, and implement `unique_id`. Ordinary manual jobs leave `UNIQUE = false` and both uniqueness options absent. Either mismatch returns the typed `InvalidUniqueDeclaration` before dispatch/fake/composition effects; runtime options alone cannot enable uniqueness. Registration and erased legacy/composition checks use the same static declaration without evaluating options. Retained authenticated policy still governs already-admitted work independently of later declaration changes. No dispatch-site opt-in is needed. `unique_id` is an ordinary synchronous method borrowing `self` and returning an owned `String`; its runtime value is captured before encoding, not evaluated at compile time or reconstructed from stored job data. Use authorized tenant and business identities, not arbitrary request identifiers. Empty identities and identities longer than 1,024 bytes are rejected. The registered job name, application name, cache prefix, store and business identity scope the key; queues and database queue connection names do not partition that identity.
+
+#### Coordination setup
+
+Enable a database driver feature and `redis`. Use the built-in **database queue** and a named built-in **standalone Redis cache lock store**, with an explicit lock connection:
+
+```rust
+use laravel::config::cache::RedisStore;
+use laravel::config::redis::ConnectionConfig;
+
+// Inside Application::configure().with_config(|config, env| { ... }):
+config.redis.add_connection(
+    "queue_locks",
+    ConnectionConfig::new(env.require::<String>("QUEUE_LOCK_REDIS_URL")),
+);
+config.cache.add_store(
+    "queue_coordination",
+    RedisStore::new().connection("queue_locks").lock_connection("queue_locks"),
+);
+```
+
+Keep `APP_NAME`, `CACHE_PREFIX`, `APP_KEY`, the store name and its lock connection configuration stable and identical across every dispatcher and worker sharing these jobs. Choose an application-specific cache prefix, shared across that application's replicas; never generate a per-process namespace. Use a dedicated coordination Redis database with appropriate persistence/eviction policy, separate from disposable cached values. Cache flush, eviction, failover data loss or administrative deletion can remove owners and permit duplicate admissions.
+
+Admission validates the actual Redis lock connection, not just its boot configuration. Ownership operations pin that validated standalone handle. Replacing a cache store, changing the live Redis destination/database, or rebinding it to Cluster is rejected before acquisition; worker/replay cleanup checks the retained binding and never follows a replacement to unlock another backend. Matching host names are configuration identities, not proof against DNS changes, failover data loss or an administrator replacing the server behind an endpoint.
+
+`APP_KEY` authenticates retained owner policy through the existing encryption service. Configure it before enabling uniqueness; workers must retain required previous keys during rotation. Possession of an application key is a trust boundary, not protection against another trusted application writer. Do not expose queue payloads or lock owners as public capabilities.
+
+`unique_for` must represent a positive finite number of milliseconds, at most `i64::MAX / 2`, matching the existing Redis lock primitive without silently shortening the retained lifetime. Sub-millisecond zero, negative/clamped zero and overflow are rejected before acquisition. An initial delay must be shorter than the lifetime. The lifetime starts when admission is attempted, after commit where applicable; it is **not renewed** on retries or releases. Size it for expected queue delay, retries and execution, while keeping crash recovery bounded.
+
+#### Results and supported paths
+
+Dispatch still returns `laravel::Result<JobId>`. An existing owner produces the typed `laravel::queue::DuplicateJob` error, never a fake successful ID:
+
+```rust
+let job = RebuildProduct { tenant: 7, product: 42 };
+match job.dispatch().await {
+    Ok(id) => println!("Accepted dispatch {id}"),
+    Err(error) if error.is::<laravel::queue::DuplicateJob>() => {},
+    Err(error) => return Err(error),
+}
+```
+
+Inside a database transaction, awaiting dispatch returns the held work's ID before admission. Rollback acquires no owner and pushes nothing. Admission competes at commit; duplicate or backend errors then surface as `AfterCommitError`, with business data already committed. Do not blindly repeat that transaction. Commit deferral is not a transactional outbox: process death before its callback can still lose dispatch intent.
+
+| Path | Unique declaration behavior |
+| --- | --- |
+| Generated/free ordinary dispatch; scheduler's borrowed dispatch | Automatic admission on the built-in database queue |
+| Native retry or explicit release | Same retained policy and owner; no early release or lease renewal |
+| `queue:retry` | Fresh admission under retained policy and a new owner |
+| Queue fake | In-memory per-fake duplicate simulation; no real Redis owners |
+| Bulk, chains, batches, including nested and dynamic additions | Rejected before composition effects, even when the unique job is last |
+| `dispatch_sync`, sync/discard routes, Redis/SQS/Cloud/custom queue drivers | Rejected; no fallback that silently ignores uniqueness |
+| Redis Cluster, memory/database/discard/failover lock stores, custom factories or runtime store replacements | Rejected; only unmodified built-in standalone Redis coordination is supported |
+
+Entire initial compositions are inspected before any member push, batch creation, fake recording or ownership acquisition. This includes erased legacy continuations and nested batches whose registered job now declares uniqueness, even when their stored metadata is missing; identities are never reconstructed from their business data. Dynamic additions are checked before continuation/batch effects. A running handler's own earlier business effects cannot be undone by a rejected dynamic addition. Single-attempt job test helpers bypass dispatch and native settlement and therefore do not prove uniqueness; use real queue workers for those guarantees. Non-unique jobs retain their ordinary behavior.
+
+#### Settlement, uncertainty and recovery
+
+A successful, deleted or skipped/missing-model job releases its owner only after native deletion confirms the reservation is still held. A permanent failure releases only after native failure confirms removal or retained failure. Failure-record, hook and owner-cleanup errors are checked; later cleanup still runs and combined failures preserve the primary error. A lost reservation or native settlement error never authorizes unlocking. Owner-token comparison prevents cleanup of an expired predecessor from deleting a successor's owner.
+
+For decoded, preflight-qualified unique attempts, each terminal external stage has a separate five-second completion budget: native delete/fail, failed-record persistence, owner release and failure notification. The failure hook gets the shorter of the attempt timeout and five seconds. A record/hook failure or timeout does not consume the later release/notification budget. Native settlement error or timeout retains both the initiating failure and the unconfirmed settlement error and never unlocks. If native deletion was confirmed before cleanup failed, the business result remains deleted; cleanup failure must not replay it. A timeout stops waiting, **not** the external operation or its effects; unconfirmed ownership recovers by finite TTL. Unreadable/failed-preflight work never enters this authenticated finalization path and cannot authorize owner cleanup; it retains the existing unreadable-job handling and TTL fallback.
+
+Deterministic native database routing/connection validation happens before acquisition. Missing database configuration therefore acquires no owner, unlike an INSERT whose result is uncertain. A queue push or acquisition error can be ambiguous: the external operation may have executed. Such errors retain the exact owner and finite lifetime. Cancellation after acquisition, unreadable or unauthenticated metadata, process death, and a crash between native settlement and owner cleanup also recover by **TTL only**. Workers do not scrape partial JSON for unlock instructions. Do not force-unlock or blindly resend uncertain work: inspect the queue/business outcome and wait for the bounded owner lifetime.
+
+Expiry allows a successor to be admitted even if the old job still runs. Uniqueness is not cancellation, execution exclusion, fencing, durable exactly-once effects or PHP wire compatibility. Keep business operations idempotent.
+
+Failed-job replay retains its row on duplicate or uncertain push. A confirmed replay push uses a fresh authenticated owner, not the old failed token. If forgetting the failed row then fails, the command reports that the job **was requeued but its failed record could not be forgotten**. Both rows may remain; reconcile before retrying again, especially after the new owner expires.
+
+#### Payload compatibility and rollout
+
+Ordinary legacy-data jobs continue to write envelope `version: 1`, with no reserved descriptors or ownership field. Unique jobs write envelope `version: 2`, explicit `model_data_version: 1`, and `required_capabilities: ["unique-ownership-v1"]`. Envelope version is never a model decoder selector. Retained policy authenticates the selected model-data version as well as job ID, registered name, store, namespace, identity, owner, lifetime and coordinator binding. Policy is retained for existing work even if its current declaration changes or removes uniqueness. Native retries never reinterpret it; failed replay uses that retained policy with a fresh owner. Keep old store definitions, namespaces and decryption keys available until delayed, running and retained failed jobs using them are drained. A missing registration, wrong namespace, altered policy or incompatible format fails closed without unlocking; finite expiry remains the fallback.
+
+This standalone uniqueness reader supports legacy model data 1 only. It rejects `model-data-v2` and combined requirements before model restoration, callbacks or handlers; accepting model data 2 requires the separate connection-identity implementation. Requirements must be known, bounded, nonempty, duplicate-free and exactly match the present policy and selected model format. Version-2 descriptors are mandatory and non-null; unknown version-2 fields reject. Explicit null ownership is not absence. Descriptor-less branch-v2 payloads and earlier unreleased ownership seals are not inferred or upgraded; only actual upstream version 1 is a legacy compatibility contract. New seals use the existing encryption service with domain `laravel.queue.unique.v2` and the retained model selector. Replay validates first, preserves descriptors and reseals a fresh owner under that same selector.
+
+Chain members and callbacks carry independent descriptors; root version does not select their decoder. Every nested member, batch option callback and continuation is checked before earlier composition effects. Callbacks never carry ownership. These checks do not authorize model connections or authenticate arbitrary business data.
+
+Deploy format-2-capable readers to **all workers first**, then enable unique writers. Older workers cannot execute format 2 and may move those jobs to failed storage; they cannot perform uniqueness cleanup. Drain/isolate incompatible readers rather than relying on mixed versions. Base workers can ignore new metadata on nested members/callbacks even under a readable root, so drain/isolate their retained callback execution too. Rollback readers must support every still-retained descriptor, requirement and seal generation; disabling writers or removing an attribute does not rewrite retained work. Before adding uniqueness to an existing job name, drain its format-1 queued and failed jobs or use a new registered name: readers/replay reject missing policy for a currently unique declaration rather than silently bypass admission. Format-1 metadata cannot smuggle owner authority. Removing an attribute does not remove the obligations of its retained format-2 jobs.
 
 <a name="job-options"></a>
 ## Retries and timeouts

@@ -74,6 +74,18 @@ pub(crate) struct Options {
     pub(crate) continuation: Option<Continuation>,
 }
 
+impl Options {
+    pub(crate) fn check_wire(&self) -> Result<()> {
+        for callback in self.then.iter().chain(&self.catch).chain(&self.finally) {
+            callback.model_data_version()?;
+        }
+        if let Some(continuation) = &self.continuation {
+            continuation.chain.check_wire()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Continuation {
     pub(crate) chain: Chain,
@@ -96,6 +108,13 @@ pub struct BatchSpec {
 }
 
 impl BatchSpec {
+    pub(crate) fn check_wire(&self) -> Result<()> {
+        for chain in &self.jobs {
+            chain.check_wire()?;
+        }
+        self.options.check_wire()
+    }
+
     pub(crate) fn member_ids(&self) -> Vec<uuid::Uuid> {
         self.jobs.iter().flat_map(Chain::member_ids).collect()
     }
@@ -121,9 +140,16 @@ impl BatchSpec {
     ) -> BoxFuture<'static, Result<BatchId>> {
         Box::pin(async move {
             let manager = QueueManager::of(context.services());
+            for chain in &self.jobs {
+                super::unique::reject_links(&chain.jobs)?;
+            }
+            if let Some((chain, _)) = &continuation {
+                super::unique::reject_links(&chain.jobs)?;
+            }
             let id = self.id;
             let continues = continuation.is_some();
             self.options.continuation = continuation.map(|(chain, member_of)| Continuation { chain, member_of });
+            self.check_wire()?;
             if manager.fakes.record_batch(&self) {
                 return Ok(id);
             }
@@ -355,6 +381,9 @@ pub(crate) fn settle<'a>(
 }
 
 async fn add(id: BatchId, jobs: Vec<Chain>, context: &Context) -> Result<()> {
+    for chain in &jobs {
+        super::unique::reject_links(&chain.jobs)?;
+    }
     let manager = QueueManager::of(context.services());
     let store = Store::open(&manager)?;
     let members: Vec<_> = jobs.iter().flat_map(Chain::member_ids).collect();
@@ -390,6 +419,10 @@ async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Co
         cancelled,
         options,
     } = reached;
+    if let Err(error) = options.check_wire() {
+        context.report(error);
+        return;
+    }
     let batch = match Store::open(&QueueManager::of(context.services())) {
         Ok(store) => store.find(id).await,
         Err(error) => Err(error),
