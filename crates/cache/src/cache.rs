@@ -56,16 +56,21 @@ pub type DatabaseStoreFactory = fn(&Container, &crate::config::cache::DatabaseSt
 
 enum Slot {
     Defined(StoreConfig),
-    Created { id: u64, store: Arc<dyn ErasedStore> },
+    Created {
+        id: u64,
+        store: Arc<dyn ErasedStore>,
+        definition: Option<StoreConfig>,
+    },
 }
 
 impl Slot {
-    fn created(store: Arc<dyn ErasedStore>) -> Self {
+    fn created(store: Arc<dyn ErasedStore>, definition: Option<StoreConfig>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
         Self::Created {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             store,
+            definition,
         }
     }
 }
@@ -152,10 +157,51 @@ impl CacheManager {
         Ok(Repository::new(name, Arc::clone(&self.prefix), store, id))
     }
 
+    pub(crate) fn failure_repository(&self, name: &str) -> Result<Repository> {
+        let (id, store) = self.resolve(name)?;
+        let definition = {
+            let stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
+            match stores.get(name) {
+                Some(Slot::Created {
+                    id: current,
+                    definition: Some(definition),
+                    ..
+                }) if *current == id => definition.clone(),
+                _ => {
+                    return Err(crate::error::fail(
+                        "exception history requires a configured built-in memory or standalone Redis store",
+                    ));
+                }
+            }
+        };
+        if self.drivers.0.contains_key(&definition.driver().to_ascii_lowercase()) {
+            return Err(crate::error::fail(
+                "exception history does not admit custom cache factories",
+            ));
+        }
+        let store = match definition {
+            StoreConfig::Memory => store,
+            #[cfg(feature = "redis")]
+            StoreConfig::Redis(config) => {
+                let redis = self
+                    .services
+                    .built::<crate::redis::RedisManager>()
+                    .ok_or_else(|| crate::error::fail("exception history requires the Redis manager"))?;
+                Arc::new(redis::RedisStore::for_failures(redis, &config)?) as Arc<dyn ErasedStore>
+            }
+            _ => {
+                return Err(crate::error::fail(
+                    "exception history supports only built-in memory policy tests or standalone Redis",
+                ));
+            }
+        };
+        Ok(Repository::new(name, Arc::clone(&self.prefix), store, id))
+    }
+
     fn resolve(&self, name: &str) -> Result<(u64, Arc<dyn ErasedStore>)> {
         let config = match self.stores.lock().unwrap_or_else(PoisonError::into_inner).get(name) {
             None => return Err(crate::error::fail(format!("cache store `{name}` isn't defined"))),
-            Some(Slot::Created { id, store }) => return Ok((*id, Arc::clone(store))),
+            Some(Slot::Created { id, store, .. }) => return Ok((*id, Arc::clone(store))),
             Some(Slot::Defined(config)) => config.clone(),
         };
 
@@ -164,10 +210,10 @@ impl CacheManager {
 
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = stores.entry(name.to_owned()).or_insert(Slot::Defined(config));
-        if let Slot::Defined(_) = slot {
-            *slot = Slot::created(created);
+        if let Slot::Defined(definition) = slot {
+            *slot = Slot::created(created, Some(definition.clone()));
         }
-        let Slot::Created { id, store } = slot else {
+        let Slot::Created { id, store, .. } = slot else {
             unreachable!("the store was just created");
         };
 
@@ -214,7 +260,7 @@ impl CacheManager {
     /// ```
     pub fn add_store(&self, name: impl Into<String>, store: impl Store) {
         let name = name.into();
-        let slot = Slot::created(Arc::new(store));
+        let slot = Slot::created(Arc::new(store), None);
         let replaced = self
             .stores
             .lock()

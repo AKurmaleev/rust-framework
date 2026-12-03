@@ -56,6 +56,7 @@ pub struct Payload {
 #[derive(Debug)]
 pub struct Ran {
     pub outcome: Outcome,
+    pub throttle_diagnostics: Vec<super::ThrottleDiagnostic>,
     pub chain: Chain,
     pub batch: BatchChanges,
     pub(crate) context: Option<ContextValues>,
@@ -67,6 +68,7 @@ impl Ran {
     fn ended(outcome: Outcome) -> Self {
         Self {
             outcome,
+            throttle_diagnostics: Vec::new(),
             chain: Chain::default(),
             batch: BatchChanges::default(),
             context: None,
@@ -155,6 +157,8 @@ impl Payload {
                 requested,
                 chain: jobs,
                 batch,
+                throttle_diagnostics,
+                ..
             } = attempt.take_effects();
             let chain = Chain {
                 jobs,
@@ -174,6 +178,7 @@ impl Payload {
             let values = Context::expect("a queued job").values();
             Ran {
                 outcome,
+                throttle_diagnostics,
                 chain,
                 batch,
                 context: Some((values.logged.clone(), values.hidden().clone())),
@@ -185,10 +190,18 @@ impl Payload {
     pub(crate) async fn finish(
         &self,
         outcome: &Outcome,
+        diagnostics: Vec<super::ThrottleDiagnostic>,
         chain: Chain,
         mut changes: BatchChanges,
         context: Option<&ContextValues>,
     ) -> Result<()> {
+        self.in_context_with(context, async {
+            for diagnostic in diagnostics {
+                // Reporting is infallible, best-effort delivery; it must not replay completed work.
+                Context::expect("exception throttle bookkeeping").report(diagnostic.into());
+            }
+        })
+        .await;
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
             Outcome::Skipped | Outcome::Debounced | Outcome::MissingModels => Some(Ended::Skipped),
@@ -234,11 +247,14 @@ impl Payload {
         async {
             let Ran {
                 outcome,
+                throttle_diagnostics,
                 chain,
                 batch,
                 context,
             } = self.attempt(place).await;
-            let finished = self.finish(&outcome, chain, batch, context.as_ref()).await;
+            let finished = self
+                .finish(&outcome, throttle_diagnostics, chain, batch, context.as_ref())
+                .await;
 
             match outcome {
                 Outcome::Failed { error, .. } => {

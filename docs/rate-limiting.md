@@ -20,6 +20,8 @@ Rate limiting lets you cap how often an action can occur within a given time win
 
 Rate limits also help protect your application from brute-force login attempts, keep high-volume API clients from degrading performance for other users, and keep background jobs within third-party API quotas.
 
+To defer jobs sharing a failing provider/account based on classified errors rather than normal call volume, use [shared exception throttling](queues.md#shared-exception-throttling). Its first-failure fixed window is separate from the continuously refilling GCRA limits described here.
+
 <a name="cache-configuration"></a>
 ### Cache configuration
 

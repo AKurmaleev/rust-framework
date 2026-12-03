@@ -72,6 +72,10 @@ impl Repository {
         }
     }
 
+    pub(crate) fn identity(&self) -> u64 {
+        self.id
+    }
+
     /// The store's name, as configured.
     #[must_use]
     pub fn name(&self) -> &str {

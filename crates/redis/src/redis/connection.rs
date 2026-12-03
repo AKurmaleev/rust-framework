@@ -83,6 +83,12 @@ impl Connection {
         })))
     }
 
+    /// Whether this handle targets a Redis Cluster rather than a standalone server.
+    /// This inspects the pinned handle without opening a connection.
+    pub fn is_cluster(&self) -> bool {
+        matches!(self.0.target, Target::Cluster(_))
+    }
+
     /// The connection's name.
     pub fn name(&self) -> &str {
         &self.0.name

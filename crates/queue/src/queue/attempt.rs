@@ -51,6 +51,8 @@ pub struct Attempt {
 /// What the job asked of the queue as it ran, applied once the attempt ends.
 #[derive(Debug, Default)]
 pub(crate) struct Effects {
+    pub(crate) completed: bool,
+    pub(crate) throttle_diagnostics: Vec<super::ThrottleDiagnostic>,
     pub(crate) requested: Option<Requested>,
     pub(crate) chain: Vec<Link>,
     pub(crate) batch: BatchChanges,
@@ -217,6 +219,24 @@ impl Attempt {
 
     fn effects(&self) -> MutexGuard<'_, Effects> {
         self.effects.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bookkeeping failures observed so far, without changing business disposition.
+    pub fn throttle_diagnostics(&self) -> Vec<super::ThrottleDiagnostic> {
+        self.effects().throttle_diagnostics.clone()
+    }
+
+    pub(crate) fn record_throttle(&self, diagnostic: super::ThrottleDiagnostic) {
+        self.effects().throttle_diagnostics.push(diagnostic);
+    }
+
+    pub(crate) fn mark_completed(&self) {
+        self.effects().completed = true;
+    }
+
+    pub(crate) fn completed_without_control(&self) -> bool {
+        let effects = self.effects();
+        effects.completed && effects.requested.is_none()
     }
 
     pub(crate) fn take_effects(&self) -> Effects {

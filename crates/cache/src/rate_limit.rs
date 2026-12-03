@@ -1,5 +1,9 @@
 //! The implementation of `laravel::rate_limit`. The `laravel-rust` package documents this module.
 
+/// Framework-internal typed exception-history operations used by the queue crate.
+#[doc(hidden)]
+pub mod failures;
+
 use std::time::{Duration, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderValue};

@@ -144,6 +144,7 @@ impl<J: Job> TestJob<J> {
                 TestJobResult {
                     job: J::NAME,
                     outcome: ran.outcome,
+                    throttle_diagnostics: ran.throttle_diagnostics,
                     chain: JobList::new(ran.chain.jobs),
                     added_to_batch: JobList::new(
                         ran.batch
@@ -176,12 +177,18 @@ impl<J: Job> IntoFuture for TestJob<J> {
 pub struct TestJobResult {
     job: &'static str,
     outcome: Outcome,
+    throttle_diagnostics: Vec<crate::queue::ThrottleDiagnostic>,
     chain: JobList,
     added_to_batch: JobList,
     cancelled_batch: bool,
 }
 
 impl TestJobResult {
+    /// Checked exception-history bookkeeping failures, independent of business disposition.
+    pub fn throttle_diagnostics(&self) -> &[crate::queue::ThrottleDiagnostic] {
+        &self.throttle_diagnostics
+    }
+
     /// The jobs the attempt added to its chain with
     /// [`Attempt::prepend_to_chain`](crate::queue::Attempt::prepend_to_chain) and
     /// [`append_to_chain`](crate::queue::Attempt::append_to_chain), in the order they would run.

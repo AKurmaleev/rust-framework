@@ -26,6 +26,7 @@
 - [Job middleware](#job-middleware)
     - [Defining middleware](#defining-middleware)
     - [Assigning middleware to jobs](#assigning-middleware-to-jobs)
+    - [Shared exception throttling](#shared-exception-throttling)
 - [Job chains](#job-chains)
     - [Adding jobs to the chain](#adding-jobs-to-the-chain)
     - [Chain failures](#chain-failures)
@@ -844,6 +845,39 @@ impl SendNewsletter {
 ```
 
 A job's [`timeout`](#job-options) applies to its middleware and `handle` method together. Middleware runs wherever the job executes, including on the `sync` connection and in [test attempts](#testing-a-job).
+
+<a name="shared-exception-throttling"></a>
+### Shared exception throttling
+
+Use `ThrottlesExceptions` when different jobs call the same failing provider account. It observes included errors rather than limiting normal request volume. Supply an explicit store, a trusted provider/account key, and an error classifier in the existing job `middleware` method:
+
+```rust
+use laravel::queue::{IntoMiddleware, ThrottlesExceptions};
+
+fn middleware(&self) -> impl IntoMiddleware {
+    ThrottlesExceptions::new(
+        "redis",
+        format!("payments:account:{}", self.account_id),
+        |error: &laravel::Error| error.is::<ProviderUnavailable>(),
+    )
+}
+```
+
+Here `ProviderUnavailable` is an application error type. Capture and refund jobs can use the same key; no job-class suffix is added. Derive the identity from trusted application state, qualify tenant/account boundaries explicitly, and keep the same threshold, window, classification policy and compatible clocks across workers. An incompatible stored threshold/window is an accounting error, not permission to reinterpret or clear another policy's history.
+
+By default, the first included failure starts a **600-second** window. After **ten** included errors, later attempts skip downstream work and release for the remaining window plus **three seconds**. The threshold-reaching error itself still uses native worker backoff. If the first error occurs at `00:00` and the tenth at `00:09:50`, a later check at `00:09:50` releases for `13s`; it does not start a new 600-second cooldown. Eligibility returns at `00:10:00`. Use `.with_window(threshold, std::time::Duration::from_secs(seconds))` to select another positive threshold/window.
+
+Included errors remain the original errors and use the job's native retries and backoff. Excluded errors propagate without counting or resetting. **This differs from PHP's generic `ThrottlesExceptions`, which consumes an included exception and releases using middleware backoff.** Per-job `max_errors` and ordinary GCRA rate limits remain separate and unchanged.
+
+A reset requires completed leaf work without release, delete, fail or skip, not merely an inner middleware returning `Ok(())`. It compares only the state observed at admission; intervening failures and resets are not erased. Counts saturate at the threshold, but every included failure changes the revision. This does not serialize already-admitted provider calls or provide half-open probes, singleflight or exactly-once business effects.
+
+An unavailable or unsupported history store, malformed state, invalid configuration or admission timeout prevents provider calls and releases for **30 seconds** with a typed gate diagnostic. A classifier unwind is caught only around that callback: the original provider error, status and context remain authoritative, no classification is assumed, and a typed `Classify` diagnostic retains the panic as secondary. This does not recover from `panic=abort` or preempt a non-returning callback. A count error preserves both the original provider error and the secondary storage error. A reset error after completed business work is secondary bookkeeping evidence: business success, required chain/batch finalization and native queue settlement are preserved, rather than retrying the successful handler. Surrounding middleware can read `Attempt::throttle_diagnostics()`; test attempts expose the same evidence through `TestJobResult::throttle_diagnostics()`. `ThrottleDiagnostic` provides its operation, original provider error when present, and secondary error. Its display is an operation marker; its error-source links retain both errors with their full context and causes for default reporting. The middleware does not attach account keys, namespaces or credentials; application/store error messages still require application redaction. Native finalization forwards it to the existing error reporter on an explicitly best-effort basis: logging-sink acceptance and crash durability are not guaranteed.
+
+Initial production qualification is **native database queues with the built-in standalone Redis cache store**. Explicit built-in memory stores are for local policy tests, not fleet coordination. Custom stores/factories, discard, failover, database cache stores and Redis Cluster are rejected; other queue combinations are not qualified. Each attempt pins its selected authority. No dependency on cache tags is required. Keys must be nonempty and at most **1 KiB of UTF-8 bytes**; windows must be positive and at most **24 hours**, rounded upward to milliseconds. Count updates attempt CAS at most **eight** times, and reset never retries against newly read state. Records have finite retention through the original deadline plus three seconds. This is not a cap on the number of active account identities. Admission and post-call accounting each have a **five-second I/O budget**; configure provider deadlines and job timeout to include both. A timed-out store write may already have executed, and is not blindly retried.
+
+Releases consume attempts. Existing jobs still default to **one try**; configure `tries` or `retry_for` deliberately so work can survive deferrals. `retry_for` keeps its existing precedence over `tries`. Only classified errors visible through `Next` count: model restoration, worker outer timeout, cancellation and process death are not automatically observed. Ordinary jobs and persisted queue payload formats are unchanged. Roll out the same policy to all participating workers; old workers without this middleware can still call the provider. State expires naturally, so disabling this opt-in requires no data migration or broad cache flush.
+
+For backend verification, the ignored queue exception tests require the existing `LARAVEL_TEST_REDIS_URL` and an explicit `LARAVEL_THROTTLE_TEST_REDIS_OWNED=true` marker naming an owned disposable Redis7 server. The suite creates a fresh random namespace and removes exact case keys; write-refusal tests also create and remove a restricted, temporary ACL user, so the fixture connection needs ACL administration permission. No scan/flush or shared Redis is appropriate. The optional `LARAVEL_THROTTLE_TEST_PREFIX` only selects a local instrumentation root and is not required by CI. SQLite files and bounded child-process logs belong to each temporary fixture and are cleaned after checked evidence capture. Cleanup preserves initiating errors or assertion panics together with all secondary failures and attempts later independent resources. Child signalling and reaping share one total cleanup deadline, with a final SIGKILL/reap reserve; an unconfirmed child or uncaptured log fails the test and retains its evidence directory with exact identities, custody and required cleanup action. Fixture Redis operations have a separate bounded cleanup budget. Cancellation/process termination still requires the test runner's enclosing process-scope cleanup; destructor fallback is not proof of reaping.
 
 <a name="job-chains"></a>
 ## Job chains

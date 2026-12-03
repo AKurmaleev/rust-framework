@@ -25,6 +25,9 @@
 //! plan changes, the share of the limit the key has used carries over. A key that used half of 4
 //! a minute has then used half of 2 a minute. To count one thing against two limits, use a key for each.
 //!
+//! For a fixed first-failure window shared by jobs calling one provider/account, use
+//! [`crate::queue::ThrottlesExceptions`]. It does not change this module's GCRA behavior.
+//!
 //! Limits need a store that can [compare and swap](crate::cache::Store::compare_and_swap), as
 //! the memory, database, and Redis stores can.
 

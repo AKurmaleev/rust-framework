@@ -68,6 +68,36 @@
 //! a fresh `retry_for`. When the retried job succeeds, its chain continues, and its batch stops
 //! counting it as failed. A retried job on an SQS FIFO queue gets a new deduplication ID.
 //!
+//! # Shared exception history
+//!
+//! [`ThrottlesExceptions`] shares a fixed first-failure window across jobs using the same trusted
+//! provider/account key. Configure its explicit built-in standalone Redis store and attach it
+//! through the normal job middleware method. Included errors keep native retry/backoff; unlike
+//! PHP's generic middleware, they are not consumed and converted into middleware-backoff releases.
+//!
+//! ```
+//! use laravel::queue::{IntoMiddleware, Queueable, ThrottlesExceptions, job};
+//!
+//! #[derive(Debug, thiserror::Error)]
+//! #[error("the provider is unavailable")]
+//! struct ProviderUnavailable;
+//!
+//! #[derive(Queueable)]
+//! struct CapturePayment { account_id: u64 }
+//!
+//! #[job(retry_for = 1.hours(), backoff = 7.seconds())]
+//! impl CapturePayment {
+//!     fn middleware(&self) -> impl IntoMiddleware {
+//!         ThrottlesExceptions::new(
+//!             "redis",
+//!             format!("payments:account:{}", self.account_id),
+//!             |error: &laravel::Error| error.is::<ProviderUnavailable>(),
+//!         )
+//!     }
+//!     async fn handle(self) -> laravel::Result<()> { Ok(()) }
+//! }
+//! ```
+//!
 //! # Workers
 //!
 //! `queue:work` fails for the `sync` and `discard` connections. When a connection's backend is
@@ -97,8 +127,9 @@ pub use laravel_queue::queue::{
     Drivers, Failed, Finally, HEARTBEAT, IntoBatchJob, IntoBatchJobs, IntoJobs, IntoMiddleware, Job, JobId, JobList,
     JobOptions, JobResult, JobTimedOut, JobTypes, LEASE, Middleware, MiddlewareGroup, MissingModels, Next,
     ParseIdError, PendingBatch, PendingBulk, PendingChain, PendingDispatch, Pushed, PushedBatch, QueueFake,
-    QueueManager, QueueSizes, Queueable, Reservation, ReservedJob, Then, batch, bulk, callback, cancel_batch, chain,
-    dispatch, dispatch_sync, events, fake, find_batch, job, manager, middleware,
+    QueueManager, QueueSizes, Queueable, Reservation, ReservedJob, Then, ThrottleDiagnostic, ThrottleOperation,
+    ThrottlesExceptions, batch, bulk, callback, cancel_batch, chain, dispatch, dispatch_sync, events, fake, find_batch,
+    job, manager, middleware,
 };
 
 /// Define a migration's `migrate` function to create the `database` queue driver's tables.

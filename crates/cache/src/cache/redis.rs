@@ -13,6 +13,7 @@ pub(super) struct RedisStore {
     redis: Arc<RedisManager>,
     connection: String,
     lock_connection: String,
+    pinned: Option<Connection>,
 }
 
 static INCREMENT: LazyLock<Script> = LazyLock::new(|| {
@@ -60,11 +61,27 @@ impl RedisStore {
             redis,
             connection: config.connection.clone(),
             lock_connection: config.lock_connection.clone(),
+            pinned: None,
         }
     }
 
+    pub(super) fn for_failures(redis: Arc<RedisManager>, config: &RedisStoreConfig) -> Result<Self> {
+        let mut store = Self::new(redis, config);
+        let connection = store.connection()?;
+        if connection.is_cluster() {
+            return Err(crate::error::fail(
+                "exception history requires standalone Redis, not Cluster",
+            ));
+        }
+        store.pinned = Some(connection);
+        Ok(store)
+    }
+
     fn connection(&self) -> Result<Connection> {
-        self.redis.connection(&self.connection)
+        match &self.pinned {
+            Some(connection) => Ok(connection.clone()),
+            None => self.redis.connection(&self.connection),
+        }
     }
 
     fn lock_connection(&self) -> Result<Connection> {

@@ -16,6 +16,7 @@ pub mod delivery;
 mod dispatch;
 mod driver;
 pub mod events;
+mod exception_throttle;
 mod fake;
 mod job;
 mod middleware;
@@ -62,6 +63,7 @@ pub use self::driver::{
 };
 #[doc(hidden)]
 pub use self::driver::{ErasedDriver, ErasedJob, Factories};
+pub use self::exception_throttle::{ThrottleDiagnostic, ThrottleOperation, ThrottlesExceptions};
 pub use self::fake::{CallbackList, JobList, JobTypes, Pushed, PushedBatch, QueueFake, fake};
 #[doc(hidden)]
 pub use self::job::__Registration;

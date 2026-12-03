@@ -104,7 +104,14 @@ impl MiddlewareGroup {
     }
 
     pub(crate) async fn run(self, attempt: Arc<Attempt>, handle: BoxFuture<'static, Result<()>>) -> Result<()> {
-        let mut next = Next(handle);
+        let leaf = Arc::clone(&attempt);
+        let mut next = Next(Box::pin(async move {
+            let result = handle.await;
+            if result.is_ok() {
+                leaf.mark_completed();
+            }
+            result
+        }));
         for entry in self.entries.into_iter().rev() {
             next = Next(entry.middleware.handle(Arc::clone(&attempt), next));
         }
