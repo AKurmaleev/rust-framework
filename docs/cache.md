@@ -14,6 +14,7 @@
     - [Counters](#counters)
     - [Removing items](#removing-items)
     - [Memoizing reads](#memoizing-reads)
+- [Cache tags](#cache-tags)
 - [Atomic locks](#atomic-locks)
     - [Managing locks](#managing-locks)
     - [Managing locks across processes](#managing-locks-across-processes)
@@ -360,6 +361,63 @@ let theme: Option<String> = cache.get("settings:theme").await?; // Served from m
 ```
 
 To memoize another store, call `.memo()` on it, such as `cache::store("reports")?.memo()`. Writing or forgetting a key clears its memoized entry so the request always sees its own writes.
+
+<a name="cache-tags"></a>
+## Cache tags
+
+Use `Repository::tags` to invalidate related values without keeping a list of their keys or flushing the store. Tags are supported by the `memory` store and **standalone Redis** only. Memory tags are process-local. Database, failover, discard, custom drivers, Redis Cluster, and repositories returned by `memo()` are rejected before backend I/O. Creating a tagged view does not connect to Redis. It retains that connection handle, so replacing the named connection later affects new views, not an existing view's metadata authority.
+
+```rust
+use laravel::cache;
+use std::time::Duration;
+
+# async fn example() -> laravel::Result<()> {
+let products = cache::store("redis")?.tags(["tenant:42:products"])?;
+products.put("summary", 7_u64, Duration::from_secs(60)).await?;
+let summary: Option<u64> = products.get("summary").await?;
+products.invalidate().await?;
+assert_eq!(products.get::<u64>("summary").await?, None);
+# Ok(()) }
+```
+
+Admission requires a framework-constructed `TagStore` authority containing the actual built-in backend. Custom `Store` implementations retain the default `tagged_store` result (`None`); implementing compare-and-swap does not enable tags. The authority has no public constructor or replaceable backend. Forwarding an existing authority can only forward its pinned built-in operations, not authorize a custom implementation. Storage-failure tests within the owning crate use a private test-only injection path; applications cannot use it.
+
+The view exposes `get`, `put`, `remember`, `forget`, and `invalidate`. Values use the repository's JSON encoding. A cached `None` is a value, not a miss. `get` returns type errors; `remember` treats an incompatible cached type as a miss, but **does not** turn backend failures into misses. `forget` removes only the item in the current tagged namespace, not an ordinary item with the same key.
+
+### Order and tenant scope
+
+Supply exactly the same **ordered** tags for a read and write. `["people", "artists"]` and `["artists", "people"]` address different items. Invalidating either tag makes both items unreachable. Invalidating several tags matches their **union**, not their intersection.
+
+In particular, items tagged `["tenant:1", "products"]` and `["tenant:2", "products"]` **both** become unreachable when `products` is invalidated. Adding a tenant tag does not isolate shared tag metadata. Use tenant-qualified tags such as `tenant:1:products` and `tenant:2:products`, or repositories with independently configured cache prefixes. Prefixes scope **both metadata and values**. Tags are not an authorization mechanism; derive tenant scope from trusted application input.
+
+### Lifetimes and concurrent computations
+
+Tagged operations accept 1–32 distinct, nonempty tags, each at most 256 UTF-8 bytes and at most 4096 bytes combined. Item keys are at most 1024 UTF-8 bytes. `put` and `remember` take a `Duration` that must be positive and no greater than 24 hours. Invalid tags, oversized keys, and invalid TTLs are rejected before cache I/O or computation.
+
+The framework initializes an opaque epoch for each tag with atomic add and a winner read, and rotates epochs with compare-and-swap. Each tag allows at most eight attempts before a typed `TagError::Contention`. Epoch metadata expires after 25 hours and is freshly randomized when recreated, rather than resetting a counter. This prevents an old namespace from becoming reachable merely because metadata expired or was removed. Keys use a versioned, unambiguously framed identity. The `laravel:tags:v1:` namespace is reserved for this implementation; do not write its keys directly.
+
+Epochs reuse the framework's existing random owner-token generator. Every tagged operation can panic if the operating system cannot supply random bytes when it needs to initialize or rotate an epoch; ordinary application-context and callback panic behavior also applies. Already completed rotations are not rolled back by a later panic.
+
+`remember` captures epochs **before** invoking its callback and writes only to that captured namespace. A computation that finishes after invalidation may still return its result to its own caller, but subsequent readers cannot find it in the new namespace. A read already in progress when invalidation starts may finish with old data. Concurrent cache misses are not coalesced.
+
+Invalidation is **logical**, not physical deletion or privacy erasure. Old values remain until their own TTL expires, at most 24 hours from their last write. A late old computation can write an unreachable value later; its TTL still bounds retention from that write. Metadata expiration may cause an earlier cache miss; a value TTL is an upper bound, not a minimum residence guarantee. MemoryStore reclaims expired allocations lazily on reads or write-triggered sweeps, so expiry is not a wall-clock physical-reclamation deadline. These rules assume the backend returns its current authoritative metadata; restoring an older Redis snapshot or reading stale replicated state is not fenced by this feature. Metadata and value TTLs do not impose a total live-key or memory-capacity limit. Budget namespace/key volume in deployment; MemoryStore has no hard live-capacity bound. Ordinary, untagged cache operations are unchanged. Disabling the feature leaves its finite-lived namespace to expire; it needs no key scan or whole-store flush.
+
+### Partial failure and cancellation
+
+Multi-tag invalidation is not atomic and does not roll back completed rotations. Later tags are attempted even when an earlier tag fails. `invalidate` returns a `TagInvalidationError` inside `laravel::Error`; inspect it with `downcast_ref`. `completed()` lists acknowledged rotations, and `failures()` retains each tag, original error, and state:
+
+- `Unchanged`: no mutation for that tag was acknowledged or left uncertain, including a read error or exhausted compare-and-swap conflicts.
+- `Uncertain`: a mutation may have run, but its acknowledgement failed. Do not assume that tag stayed unchanged.
+
+The aggregate's error source preserves the first failure; secondary causes remain in `failures()`. Retrying all tags is safe and establishes another invalidation boundary. An outage never silently switches metadata to a failover store.
+
+Dropping a pending `remember` callback stores no result. Dropping an operation during backend I/O cannot undo a command already sent. Canceling invalidation returns no partial-result object; any acknowledged rotations remain, and in-flight writes may still finish. No asynchronous destructor cleanup or rollback is promised. Retry all tags after cancellation when completion matters. Serialization, callback, or backend errors can leave initialized metadata, but do not imply an item was successfully stored.
+
+### Testing against Redis
+
+The ignored `cache_tags::redis_views_share_invalidation_and_keep_their_admitted_connection` integration case is included by the core CI job's `--include-ignored` selection. That job owns its Redis 7 service and explicitly sets `LARAVEL_TAG_TEST_REDIS_OWNED=true`; the test uses the existing `LARAVEL_TEST_REDIS_URL`. The dedicated CI runner's port 6379 is valid. For a local run, provision and verify an isolated service first, explicitly select its URL, and set the ownership opt-in. Never point this case at a shared Redis service. Missing configuration fails the selected test rather than silently skipping it.
+
+Every invocation appends a fresh random namespace suffix. `LARAVEL_TAG_TEST_PREFIX` optionally supplies an instrumentation/cleanup root; it is not required by CI. Items expire after one minute and epoch metadata after 25 hours. The service owner must clean up the isolated service or the exact observed test keys, including after failure; the fixture does not flush or scan the store. The namespace provides key isolation, not proof that an endpoint is owned. Tests outside CI must follow their environment's separate service-ownership and cleanup policy.
 
 <a name="atomic-locks"></a>
 ## Atomic locks

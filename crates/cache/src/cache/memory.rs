@@ -78,6 +78,9 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    fn tagged_store(&self) -> Result<Option<super::TagStore>> {
+        Ok(Some(super::TagStore::new(Arc::new(self.clone()))))
+    }
     async fn get(&self, key: &str) -> Result<Option<String>> {
         let now = crate::clock::system_now();
 

@@ -13,6 +13,7 @@ pub(super) struct RedisStore {
     redis: Arc<RedisManager>,
     connection: String,
     lock_connection: String,
+    tag_connection: Option<Connection>,
 }
 
 static INCREMENT: LazyLock<Script> = LazyLock::new(|| {
@@ -60,11 +61,15 @@ impl RedisStore {
             redis,
             connection: config.connection.clone(),
             lock_connection: config.lock_connection.clone(),
+            tag_connection: None,
         }
     }
 
     fn connection(&self) -> Result<Connection> {
-        self.redis.connection(&self.connection)
+        match &self.tag_connection {
+            Some(connection) => Ok(connection.clone()),
+            None => self.redis.connection(&self.connection),
+        }
     }
 
     fn lock_connection(&self) -> Result<Connection> {
@@ -104,6 +109,19 @@ fn only_new(ttl: Duration) -> SetOptions {
 }
 
 impl Store for RedisStore {
+    fn tagged_store(&self) -> Result<Option<super::TagStore>> {
+        let connection = self.connection()?;
+        if connection.is_cluster() {
+            return Ok(None);
+        }
+        // Pin the admitted handle: later manager replacement must not split epoch authority.
+        Ok(Some(super::TagStore::new(Arc::new(Self {
+            redis: Arc::clone(&self.redis),
+            connection: self.connection.clone(),
+            lock_connection: self.lock_connection.clone(),
+            tag_connection: Some(connection),
+        }))))
+    }
     async fn get(&self, key: &str) -> Result<Option<String>> {
         self.connection()?.get(key).await.map_err(self.failed())
     }

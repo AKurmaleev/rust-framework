@@ -111,6 +111,8 @@ jobs:
       LARAVEL_TEST_POSTGRES_URL: postgres://postgres:password@127.0.0.1:5432/laravel
       LARAVEL_TEST_MYSQL_URL: mysql://root:password@127.0.0.1:3306/laravel
       LARAVEL_TEST_REDIS_URL: redis://127.0.0.1:6379
+      # This job owns the standalone service above; tag tests use fresh per-run namespaces.
+      LARAVEL_TAG_TEST_REDIS_OWNED: "true"
     steps:
       - uses: actions/checkout@v7
 

@@ -10,6 +10,7 @@ mod memory;
 mod redis;
 mod repository;
 mod store;
+mod tagged;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,7 +36,8 @@ pub use self::lock::{Block, Lock, LockTimeout, owner_token};
 pub use self::memo::Memos;
 pub use self::memory::MemoryStore;
 pub use self::repository::Repository;
-pub use self::store::{DiscardStore, ErasedStore, Store, add_to_integer};
+pub use self::store::{DiscardStore, ErasedStore, Store, TagStore, add_to_integer};
+pub use self::tagged::{TagError, TagInvalidationError, TagInvalidationFailure, TagInvalidationState, TaggedCache};
 
 /// The application's cache stores, looked up by name.
 ///

@@ -7,6 +7,33 @@ use futures_util::future::BoxFuture;
 
 use crate::error::{Error, Result};
 
+/// An owned built-in backend admitted for tagged caching.
+///
+/// Only the framework can construct this authority. It retains the exact MemoryStore or
+/// standalone Redis handle that will execute every tagged operation, not a caller-supplied
+/// store. It cannot be constructed from a custom [`Store`] or have its backend replaced.
+/// [`Store::tagged_store`] returns it without backend I/O.
+#[derive(Clone)]
+pub struct TagStore {
+    store: Arc<dyn ErasedStore>,
+}
+
+impl TagStore {
+    pub(super) fn new(store: Arc<dyn ErasedStore>) -> Self {
+        Self { store }
+    }
+
+    pub(super) fn into_store(self) -> Arc<dyn ErasedStore> {
+        self.store
+    }
+}
+
+impl fmt::Debug for TagStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("TagStore").finish_non_exhaustive()
+    }
+}
+
 /// A cache backend that keeps encoded values by key. Every cache driver creates one.
 ///
 /// The framework provides [`MemoryStore`](super::MemoryStore), [`DiscardStore`](super::DiscardStore),
@@ -66,6 +93,19 @@ use crate::error::{Error, Result};
 /// default. Lock names arrive with the cache prefix already applied. An owner is a random token
 /// that identifies one [`Lock`](super::Lock).
 pub trait Store: Send + Sync + 'static {
+    /// Obtain the framework-owned built-in authority for tagged caching without backend I/O.
+    ///
+    /// Custom stores should retain the default `None`: implementing this trait or atomic CAS
+    /// does not authorize a custom tag backend. Only the framework can construct [`TagStore`].
+    /// Forwarding an existing authority forwards its pinned built-in backend, never the
+    /// forwarding store's own operations. Do not perform I/O in an override.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the admitted backend's configuration is invalid.
+    fn tagged_store(&self) -> Result<Option<TagStore>> {
+        Ok(None)
+    }
     /// The value of a key that hasn't expired.
     ///
     /// # Errors
@@ -277,6 +317,9 @@ pub trait Store: Send + Sync + 'static {
 }
 
 impl<S: Store> Store for Arc<S> {
+    fn tagged_store(&self) -> Result<Option<TagStore>> {
+        Store::tagged_store(self.as_ref())
+    }
     async fn get(&self, key: &str) -> Result<Option<String>> {
         self.as_ref().get(key).await
     }
@@ -452,6 +495,14 @@ impl fmt::Display for UnusableValue {
 impl std::error::Error for UnusableValue {}
 
 pub trait ErasedStore: Send + Sync {
+    /// Obtain the built-in tag capability without opening the backend.
+    ///
+    /// # Errors
+    ///
+    /// Fails when its configuration is invalid.
+    fn tagged_store(&self) -> Result<Option<TagStore>> {
+        Ok(None)
+    }
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>>;
     fn put<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<()>>;
     fn add<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<bool>>;
@@ -478,6 +529,9 @@ pub trait ErasedStore: Send + Sync {
 }
 
 impl<S: Store> ErasedStore for S {
+    fn tagged_store(&self) -> Result<Option<TagStore>> {
+        Store::tagged_store(self)
+    }
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(Store::get(self, key))
     }

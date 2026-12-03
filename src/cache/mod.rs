@@ -22,6 +22,59 @@
 //! # Ok(()) }
 //! ```
 //!
+//! [`Repository::tags`] groups related values for logical invalidation on MemoryStore or
+//! standalone Redis. Use tenant-qualified tags: list invalidation matches any tag, not their
+//! intersection. Ordinary cache keys stay separate from tagged values.
+//!
+//! ```no_run
+//! use laravel::cache;
+//! use std::time::Duration;
+//!
+//! # async fn example() -> laravel::Result<()> {
+//! let tagged = cache::store("memory")?.tags(["tenant:42:products"])?;
+//! tagged.put("summary", 7_u64, Duration::from_secs(60)).await?;
+//! assert_eq!(tagged.get::<u64>("summary").await?, Some(7));
+//! tagged.invalidate().await?;
+//! assert_eq!(tagged.get::<u64>("summary").await?, None);
+//! # Ok(()) }
+//! ```
+//!
+//! Custom stores cannot authorize their own implementation as a tag backend:
+//!
+//! ```compile_fail
+//! use std::sync::Arc;
+//! use std::time::Duration;
+//! use laravel::cache::Store;
+//! use laravel_cache::cache::ErasedStore;
+//!
+//! struct CustomStore;
+//! impl Store for CustomStore {
+//!     fn tagged_store(&self) -> laravel::Result<Option<Arc<dyn ErasedStore>>> {
+//!         Ok(Some(Arc::new(Self)))
+//!     }
+//!     async fn get(&self, _: &str) -> laravel::Result<Option<String>> { Ok(None) }
+//!     async fn put(&self, _: &str, _: String, _: Duration) -> laravel::Result<()> { Ok(()) }
+//!     async fn add(&self, _: &str, _: String, _: Duration) -> laravel::Result<bool> { Ok(true) }
+//!     async fn increment(&self, _: &str, _: i64) -> laravel::Result<Option<i64>> { Ok(None) }
+//!     async fn forget(&self, _: &str) -> laravel::Result<bool> { Ok(false) }
+//!     async fn flush(&self) -> laravel::Result<()> { Ok(()) }
+//! }
+//! ```
+//!
+//! The framework's pinned tag authority has no public constructor or writable backend:
+//!
+//! ```compile_fail
+//! use std::sync::Arc;
+//! use laravel::cache::{DiscardStore, TagStore};
+//! let authority = TagStore::new(Arc::new(DiscardStore));
+//! ```
+//!
+//! ```compile_fail
+//! use std::sync::Arc;
+//! use laravel::cache::{DiscardStore, TagStore};
+//! let authority = TagStore { store: Arc::new(DiscardStore) };
+//! ```
+//!
 //! The cache manager creates each store on first use. A store connects to its backend only when
 //! it first reads or writes a value, so an unreachable database never stops the application from
 //! booting.
@@ -37,8 +90,9 @@ pub(crate) use laravel_cache::cache::*;
 #[doc(inline)]
 pub use laravel_cache::cache::{
     Block, CacheManager, DiscardStore, Drivers, Lock, LockTimeout, MemoryStore, Repository, Store, StoreDefinition,
-    add, decrement, flexible, flush, forget, get, has, increment, increment_or_add, lock, manager, many, memo, pull,
-    put, put_many, remember, restore_lock, store, touch,
+    TagError, TagInvalidationError, TagInvalidationFailure, TagInvalidationState, TagStore, TaggedCache, add,
+    decrement, flexible, flush, forget, get, has, increment, increment_or_add, lock, manager, many, memo, pull, put,
+    put_many, remember, restore_lock, store, touch,
 };
 
 /// Define a migration's `migrate` function to create the `database` cache store's tables.

@@ -83,6 +83,13 @@ impl Connection {
         })))
     }
 
+    /// Whether this handle addresses a cluster rather than one server. Does no I/O.
+    /// Cloned handles retain this topology even if the manager replaces their named connection.
+    #[must_use]
+    pub fn is_cluster(&self) -> bool {
+        matches!(self.0.target, Target::Cluster(_))
+    }
+
     /// The connection's name.
     pub fn name(&self) -> &str {
         &self.0.name

@@ -72,6 +72,35 @@ impl Repository {
         }
     }
 
+    pub(super) fn tag_scope(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.prefix.as_bytes()))
+    }
+
+    /// Create an ordered [`TaggedCache`](super::TaggedCache) view without backend I/O.
+    ///
+    /// Supports MemoryStore and standalone Redis only. Redis views retain the admitted
+    /// connection handle; replacing its name in the Redis manager does not change that view.
+    /// Supply the same ordered tags when reading and writing. Invalidation matches any tag,
+    /// not their intersection; tenant isolation needs tenant-qualified tags or separate prefixes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TagError`](super::TagError) for unsupported/memoized views or tags outside
+    /// the documented count/byte/uniqueness bounds, or a Redis configuration error. Custom
+    /// drivers, database, failover, discard and Redis Cluster have no supported tag capability.
+    pub fn tags(&self, tags: impl IntoIterator<Item = impl AsRef<str>>) -> Result<super::TaggedCache> {
+        if self.memoized {
+            return Err(super::TagError::UnsupportedStore.into());
+        }
+        let store = self
+            .store
+            .tagged_store()?
+            .ok_or(super::TagError::UnsupportedStore)?
+            .into_store();
+        super::TaggedCache::new(Self { store, ..self.clone() }, tags)
+    }
+
     /// The store's name, as configured.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -717,7 +746,7 @@ impl Repository {
     }
 
     /// The key's value, and the span of the read, which a memoized value doesn't have.
-    async fn read(&self, key: &str) -> Result<(Option<String>, tracing::Span)> {
+    pub(super) async fn read(&self, key: &str) -> Result<(Option<String>, tracing::Span)> {
         let prefixed = self.key(key);
         let memos = self.memos();
         if let Some(value) = memos.as_ref().and_then(|memos| memos.get(self.id, &prefixed)) {

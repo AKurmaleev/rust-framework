@@ -13,6 +13,7 @@ mod cache_headers;
 mod cache_logging;
 #[cfg(feature = "redis")]
 mod cache_redis;
+mod cache_tags;
 mod concurrency;
 mod config;
 mod config_sections;
