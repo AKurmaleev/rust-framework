@@ -10,7 +10,7 @@ use laravel::foundation::{ApplicationBuilder, ServiceProvider, StartupError};
 use laravel::schedule::events::{
     ScheduledTaskFailed, ScheduledTaskFinished, ScheduledTaskSkipped, ScheduledTaskStarting,
 };
-use laravel::schedule::{self, Schedule, TaskResult};
+use laravel::schedule::{self, Schedule, TaskResult, Weekday};
 use laravel::testing::MakesConsoleRequests;
 use laravel::time::Timestamp;
 
@@ -50,7 +50,7 @@ fn coordinated(store: laravel::cache::MemoryStore) -> ApplicationBuilder {
 
 #[tokio::test]
 async fn each_task_runs_in_a_span_inside_the_commands() {
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = crate::support::Lines::capture();
     let app = configure()
         .with_schedule(|schedule, _| {
             schedule
@@ -560,7 +560,7 @@ async fn one_server_uses_shared_database_locks_and_distinguishes_process_definit
     }
     let connection = apps[0].resolve::<DatabaseManager>().await.connection("elections")?;
     connection
-        .query("CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration INTEGER NOT NULL)")
+        .query("CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration TIMESTAMP(6) NOT NULL)")
         .statement()
         .await?;
     for app in &apps {
@@ -643,7 +643,7 @@ async fn overlap_backend_failures_fail_closed_and_release_errors_fail_the_invoca
     app.resolve::<DatabaseManager>()
         .await
         .connection("locks")?
-        .query("CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration INTEGER NOT NULL)")
+        .query("CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT NOT NULL, expiration TIMESTAMP(6) NOT NULL)")
         .statement()
         .await?;
     app.command("schedule:run").await.assert_exit_code(1);
@@ -665,7 +665,7 @@ impl ServiceProvider for Package {
                 records.push(format!("package:{}", laravel::config().app.name));
             })
             .name("package")
-            .sequential();
+            .blocking();
     }
 }
 
@@ -681,7 +681,7 @@ fn discovered(schedule: &mut Schedule, config: &Config) {
             }
         })
         .name("discovered")
-        .sequential();
+        .blocking();
 }
 
 #[tokio::test]
@@ -802,8 +802,7 @@ async fn tasks_have_fresh_contexts_and_once_memos() {
                     |records: Inject<Records>, barrier: Inject<tokio::sync::Barrier>| async move {
                         barrier.wait().await;
                         assert!(!laravel::context::has("task-only"));
-                        let task = laravel::context::get::<String>("scheduled_task");
-                        assert_eq!(task.as_deref(), Some("second"));
+                        assert!(!laravel::context::has("scheduled_task"));
                         records.push(number().await.to_string());
                     },
                 )
@@ -831,7 +830,7 @@ async fn due_selection_and_time_windows_keep_the_starting_minute_after_a_task_cr
                     at(&app, "2026-10-05T09:01:00Z");
                 })
                 .name("advance")
-                .sequential();
+                .blocking();
             schedule
                 .call(|records: Inject<Records>| async move {
                     records.push("snapshot");
@@ -942,7 +941,7 @@ async fn failures_and_panics_do_not_stop_later_tasks_or_completion_hooks() {
                 .call(panicking_task)
                 .name("panic")
                 .without_overlapping()
-                .sequential()
+                .blocking()
                 .after(|result: Event<TaskResult>, records: Inject<Records>| async move {
                     assert!(!result.succeeded());
                     records.push("after-panic");
@@ -956,7 +955,7 @@ async fn failures_and_panics_do_not_stop_later_tasks_or_completion_hooks() {
                 })
                 .name("before-error")
                 .without_overlapping()
-                .sequential()
+                .blocking()
                 .before(|| async { Err(laravel::abort_with(500, "before failed")) })
                 .after(|_: Event<TaskResult>, records: Inject<Records>| async move {
                     records.push("after-before");
@@ -965,7 +964,7 @@ async fn failures_and_panics_do_not_stop_later_tasks_or_completion_hooks() {
                 .call(|| async {})
                 .name("hook-error")
                 .without_overlapping()
-                .sequential()
+                .blocking()
                 .after(|_: Event<TaskResult>| async { Err(laravel::abort_with(500, "after failed")) })
                 .on_success(|result: Event<TaskResult>, records: Inject<Records>| async move {
                     assert!(result.succeeded());
@@ -974,7 +973,7 @@ async fn failures_and_panics_do_not_stop_later_tasks_or_completion_hooks() {
             schedule
                 .call(|| async {})
                 .name("filter-error")
-                .sequential()
+                .blocking()
                 .when(|| async { Err(laravel::abort_with(500, "filter failed")) });
             schedule
                 .call(|records: Inject<Records>| async move {
@@ -1018,11 +1017,11 @@ async fn lifecycle_events_observe_execution_and_listener_failures_do_not_prevent
                     records.push("body");
                 })
                 .name("success")
-                .sequential();
+                .blocking();
             schedule
                 .call(|| async {})
                 .name("skipped")
-                .sequential()
+                .blocking()
                 .when(|| async { false });
             schedule
                 .call(|| async { Err(laravel::abort_with(500, "failed")) })
@@ -1099,15 +1098,27 @@ async fn application_commands_preserve_exact_arguments_and_write_or_append_outpu
             schedule
                 .command("hello")
                 .args(["Taylor; $HOME"])
-                .sequential()
+                .blocking()
                 .send_output_to("greetings.txt");
             schedule
                 .command("greet")
                 .args(["--", "-Jess"])
                 .append_output_to("greetings.txt")
-                .on_success(|result: Event<TaskResult>| async move {
-                    let output = std::fs::read_to_string(result.output.as_ref().unwrap()).unwrap();
-                    assert_eq!(output, "Hello, Taylor; $HOME!\nHello, -Jess!\n");
+                .on_success(async |result: Event<TaskResult>| -> laravel::Result<()> {
+                    let output = result.output.as_ref().unwrap();
+                    let expected = "Hello, Taylor; $HOME!\nHello, -Jess!\n";
+
+                    assert!(output.path().ends_with("greetings.txt"));
+                    assert_eq!(output.text().await?, expected);
+                    assert_eq!(output.bytes().await?, expected.as_bytes());
+
+                    let stream = output.stream().await?;
+                    laravel::storage::disk("local")?
+                        .write_stream("archived.txt", stream)
+                        .await?;
+                    assert_eq!(laravel::storage::disk("local")?.get("archived.txt").await?, expected);
+
+                    Ok(())
                 });
         })
         .create();
@@ -1135,22 +1146,27 @@ async fn external_processes_use_base_path_merge_output_and_report_nonzero_exit_c
             schedule
                 .exec("printf")
                 .args(["%s", "literal; $HOME"])
-                .sequential()
+                .blocking()
                 .send_output_to("out.txt");
             schedule
                 .exec("./shell")
                 .args(["-c", "printf 'from base path' > relative"])
-                .sequential();
+                .blocking();
             schedule
                 .shell("printf ':stderr' >&2; printf ':stdout'; printf 'cwd' > marker; exit 7")
                 .name("failure")
-                .sequential()
+                .blocking()
                 .append_output_to("out.txt")
                 .on_failure(|result: Event<TaskResult>, records: Inject<Records>| async move {
                     assert_eq!(result.exit_code, Some(7));
                     records.push("exit-7");
                 });
-            schedule.exec("omega-missing-program").name("missing");
+            schedule.exec("laravel-missing-program").name("missing");
+            schedule
+                .exec("printf")
+                .args(["unwritten"])
+                .name("unwritable")
+                .send_output_to("logs/out.txt");
             schedule.call(|records: Inject<Records>| async move {
                 records.push("last");
             });
@@ -1159,7 +1175,13 @@ async fn external_processes_use_base_path_merge_output_and_report_nonzero_exit_c
     app.command("schedule:run")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("status 7");
+        .assert_error_output_contains("status 7")
+        .assert_error_output_contains("missing failed  ")
+        .assert_error_output_contains("\nfailed to start `laravel-missing-program`: ")
+        .assert_error_output_contains(&format!(
+            "\ncan't open the output file `{}`: ",
+            directory.path().join("logs/out.txt").display()
+        ));
     assert_eq!(
         std::fs::read_to_string(directory.path().join("out.txt")).unwrap(),
         "literal; $HOME:stderr:stdout"
@@ -1230,7 +1252,7 @@ async fn closures_are_listed_by_where_theyre_scheduled_and_functions_by_their_pa
     let listing = app.command("schedule:list --json").await;
     let listing: serde_json::Value = serde_json::from_str(listing.output()).unwrap();
 
-    assert_eq!(listing[0]["command"], "integration::schedule::prune");
+    assert_eq!(listing[0]["command"], "queue::schedule::prune");
     assert_eq!(listing[1]["command"], format!("Closure at: tests/schedule.rs:{line}"));
 }
 
@@ -1246,6 +1268,15 @@ async fn listing_respects_composed_frequencies_leap_days_and_empty_schedules() {
                 .name("month-days")
                 .hourly()
                 .days_of_month([1, 15]);
+            schedule
+                .call(|| async {})
+                .name("weekly-on")
+                .weekly_on(Weekday::Monday, "08:00");
+            schedule
+                .call(|| async {})
+                .name("sun-wed")
+                .daily()
+                .days([Weekday::Sunday, Weekday::Wednesday]);
         })
         .create();
     at(&app, "2027-02-01T00:00:00Z");
@@ -1260,6 +1291,10 @@ async fn listing_respects_composed_frequencies_leap_days_and_empty_schedules() {
     assert_eq!(listing[2]["next_due_date"], "2028-02-29 09:00:00 +00:00");
     assert_eq!(listing[3]["expression"], "0 0 1,15 * *");
     assert_eq!(listing[3]["next_due_date"], "2027-02-15 00:00:00 +00:00");
+    assert_eq!(listing[4]["expression"], "0 8 * * 1");
+    assert_eq!(listing[4]["next_due_date"], "2027-02-01 08:00:00 +00:00");
+    assert_eq!(listing[5]["expression"], "0 0 * * 0,3");
+    assert_eq!(listing[5]["next_due_date"], "2027-02-03 00:00:00 +00:00");
     let empty = configure().create();
     empty
         .command("schedule:list --json")
@@ -1408,7 +1443,7 @@ async fn sub_minute_tasks_start_immediately_repeat_in_order_and_reset_each_invoc
                 } else {
                     task.every_ten_seconds();
                 }
-                task.name(name).without_overlapping().mondays().sequential();
+                task.name(name).without_overlapping().mondays().blocking();
             }
             schedule.call(|records: Inject<Records>| async move {
                 records.push("minute");
@@ -1459,7 +1494,7 @@ async fn slow_repeats_skip_missed_ticks_and_drain_hooks_without_admitting_after_
                     }
                 })
                 .every_two_seconds()
-                .sequential()
+                .blocking()
                 .after(move |_: Event<TaskResult>, records: Inject<Records>| async move {
                     records.push(format!("after:{}", started.elapsed().as_secs()));
                 });
@@ -1554,7 +1589,7 @@ async fn task_failures_allow_later_repeats_but_no_attempt_starts_at_the_minute_b
 }
 
 #[tokio::test(start_paused = true)]
-async fn sequential_tasks_block_later_admission_through_hooks_without_waiting_for_prior_tasks() {
+async fn blocking_tasks_block_later_admission_through_hooks_without_waiting_for_prior_tasks() {
     let started = tokio::time::Instant::now();
     let app = configure()
         .with_services(|services| {
@@ -1578,7 +1613,7 @@ async fn sequential_tasks_block_later_admission_through_hooks_without_waiting_fo
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     records.push(format!("blocking:{}", started.elapsed().as_secs()));
                 })
-                .sequential()
+                .blocking()
                 .after(move |_: Event<TaskResult>, records: Inject<Records>| async move {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     records.push(format!("blocking-hook:{}", started.elapsed().as_secs()));
@@ -1593,7 +1628,7 @@ async fn sequential_tasks_block_later_admission_through_hooks_without_waiting_fo
         .create();
     tokio::time::timeout(std::time::Duration::from_secs(10), app.command("schedule:run"))
         .await
-        .expect("sequential tasks must not wait for earlier concurrent tasks")
+        .expect("blocking tasks must not wait for earlier concurrent tasks")
         .assert_successful();
     assert_eq!(
         records(&app).await,
@@ -1658,7 +1693,7 @@ async fn concurrent_repeats_skip_occupied_ticks_through_hooks_and_drain_beyond_t
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_sequential_repeats_admit_later_due_definitions_before_starting_again() {
+async fn slow_blocking_repeats_admit_later_due_definitions_before_starting_again() {
     let started = tokio::time::Instant::now();
     let app = configure()
         .with_schedule(move |schedule, _| {
@@ -1668,7 +1703,7 @@ async fn slow_sequential_repeats_admit_later_due_definitions_before_starting_aga
                     tokio::time::sleep(std::time::Duration::from_millis(2250)).await;
                 })
                 .every_second()
-                .sequential();
+                .blocking();
             schedule
                 .call(move |records: Inject<Records>| async move {
                     records.push(format!("fast:{}", started.elapsed().as_secs()));
@@ -1717,6 +1752,51 @@ async fn interrupts_stop_admitting_repeats_and_drain_active_attempts_through_hoo
         .assert_successful();
     assert_eq!(records(&app).await, ["fast:0", "slow:3", "hook:4:3"]);
     assert_eq!(started.elapsed(), Duration::from_secs(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_signals_stop_the_repeats_of_runs_in_progress_and_not_of_later_runs() {
+    use std::time::Duration;
+
+    let store = laravel::cache::MemoryStore::default();
+    let started = tokio::time::Instant::now();
+    let scheduler = coordinated(store.clone())
+        .with_schedule(move |schedule, _| {
+            schedule
+                .call(move |records: Inject<Records>| async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    records.push(format!("first:{}", started.elapsed().as_secs()));
+                })
+                .blocking();
+            schedule
+                .call(move |records: Inject<Records>| async move {
+                    records.push(format!("tick:{}", started.elapsed().as_secs()));
+                })
+                .every_second();
+            schedule.call(move |records: Inject<Records>| async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                records.push(format!("slow:{}", started.elapsed().as_secs()));
+            });
+        })
+        .create();
+    let deploy = coordinated(store).create();
+
+    at(&scheduler, "2026-10-05T12:00:10Z");
+    let (run, interrupt) = tokio::join!(scheduler.command("schedule:run"), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        deploy.command("schedule:interrupt").await
+    });
+    interrupt
+        .assert_successful()
+        .assert_error_output_contains("Interrupt signal sent.");
+    run.assert_successful();
+    assert_eq!(records(&scheduler).await, ["first:2", "tick:2", "slow:5"]);
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+    scheduler.resolve::<Records>().await.clear();
+    at(&scheduler, "2026-10-05T12:00:56Z");
+    scheduler.command("schedule:run").await.assert_successful();
+    assert_eq!(records(&scheduler).await, ["first:7", "tick:7", "tick:8", "slow:10"]);
 }
 
 #[tokio::test]
@@ -1782,7 +1862,7 @@ fn invalid_cron_definitions_fail_startup_with_the_task_name(#[case] expression: 
 
 #[test]
 fn invalid_times_and_process_options_fail_at_startup() {
-    let schedules: [fn(&mut laravel::schedule::Schedule); 8] = [
+    let schedules: [fn(&mut laravel::schedule::Schedule); 9] = [
         |schedule| {
             schedule.call(|| async {}).daily_at("25:00");
         },
@@ -1809,6 +1889,9 @@ fn invalid_times_and_process_options_fail_at_startup() {
         },
         |schedule| {
             schedule.command("schedule:clear-cache");
+        },
+        |schedule| {
+            schedule.command("schedule:interrupt");
         },
     ];
     for schedule in schedules {
@@ -1867,7 +1950,7 @@ async fn command_lines_split_into_the_command_and_its_arguments() {
         .with_schedule(|schedule, _| {
             schedule
                 .command("greet 'Taylor Otwell' --no-interaction")
-                .sequential()
+                .blocking()
                 .send_output_to("greetings.txt");
             schedule
                 .command("greet --")
@@ -1890,4 +1973,62 @@ async fn command_lines_split_into_the_command_and_its_arguments() {
     app.command("schedule:list")
         .await
         .assert_output_contains("greet 'Taylor Otwell' --no-interaction");
+}
+
+#[derive(laravel::queue::Queueable)]
+struct ScheduledDigest {
+    edition: String,
+}
+
+#[laravel::queue::job]
+impl ScheduledDigest {
+    async fn handle(self, records: Inject<Records>) {
+        records.push(format!("digest:{}", self.edition));
+    }
+}
+
+#[tokio::test]
+async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
+    let app = configure()
+        .with_config(|config, _| {
+            config
+                .queue
+                .add_connection("secondary", laravel::config::queue::ConnectionConfig::Sync);
+        })
+        .with_schedule(|schedule, _| {
+            schedule
+                .job(ScheduledDigest {
+                    edition: "morning".to_owned(),
+                })
+                .on_connection("secondary")
+                .on_queue("emails")
+                .weekly_on(Weekday::Monday, "08:00")
+                .on_one_runner();
+        })
+        .create();
+
+    at(&app, "2026-10-05T08:00:00Z"); // Monday 08:00 UTC
+
+    let queue = app.scope(async || laravel::queue::fake()).await;
+    app.command("schedule:run").await.assert_successful();
+
+    queue.assert_pushed_where::<ScheduledDigest>(|job| {
+        job.edition == "morning" && job.connection() == "secondary" && job.queue() == "emails"
+    });
+    // Running again dispatches a fresh copy without needing `Clone` on the job...
+    at(&app, "2026-10-12T08:00:00Z");
+    app.command("schedule:run").await.assert_successful();
+    queue.assert_pushed_times::<ScheduledDigest>(2);
+}
+
+#[tokio::test]
+async fn misplaced_job_options_stop_startup() {
+    let bad_queue = configure()
+        .with_schedule(|schedule, _| {
+            schedule.call(|| async {}).on_queue("emails").daily();
+        })
+        .try_create()
+        .unwrap_err()
+        .to_string();
+    assert!(bad_queue.contains("only supported for scheduled jobs"), "{bad_queue}");
 }

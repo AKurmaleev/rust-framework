@@ -17,18 +17,18 @@
 <a name="introduction"></a>
 ## Introduction
 
-Your application often needs to tell users that something happened. When a customer pays an invoice, you might email them, send them a short text message, and post the payment to their team's Slack channel. A notification describes that event once, with one message for each channel, and Laravel delivers each message to each user or team you name.
+When a customer pays an invoice, you might email them, send a text message, and post the payment to their team's Slack channel. A notification describes that event once and builds a message for each channel, and Laravel delivers those messages to every user or team you specify.
 
-Laravel sends notifications by email, by text message, to Slack, and through [channels that packages add](#package-channels), such as Discord. Email goes through [mail](mail.md) and text messages through [SMS](sms.md), with the configuration and queues those pages describe, so set up the channels you use there first. Laravel has no database or broadcast channels.
+Laravel delivers notifications over email, SMS, Slack, and [custom package channels](#package-channels) such as Discord. Email uses [mail](mail.md) and text messages use [SMS](sms.md), inheriting the configuration and queues from those guides, so configure each channel you plan to use first.
 
 Keep notifications short and informational. To send one email with its own layout and attachments, such as an order receipt, send a [mailable](mail.md) directly.
 
 <a name="writing-notifications"></a>
 ## Writing notifications
 
-A notification is a struct that holds the data its messages need, with `#[notification]` on the `impl` that builds them. A `mail` method builds the email, an `sms` method builds the text message, and a notification may have either or both. You may keep your notifications in a module such as `src/notifications.rs`.
+Each notification is a struct holding the data its messages need, paired with an `impl` block annotated with `#[notification]`. Define a `mail`, `sms`, or `slack` method for each channel the notification supports, typically in a module such as `src/notifications.rs`.
 
-Say your application has an `Invoice` [model](models.md) and an `InvoicePaidEmail` [mailable](#mail-messages). This notification tells a user that their invoice is paid:
+For example, suppose your application has an `Invoice` [model](models.md) and an `InvoicePaidEmail` [mailable](#mail-messages). This notification alerts a user when their invoice is paid:
 
 ```rust
 use laravel::mail::Mailable;
@@ -54,9 +54,9 @@ impl InvoicePaid {
 
 Each method's second argument is the notifiable that receives the message, here a `&User`. Every method in one `impl` takes the same notifiable type. To send the notification to teams too, write a second `#[notification]` impl whose methods take `&Team`, as the [Slack example](#slack-messages) does.
 
-Laravel calls these methods once for each notifiable, in the code that sends the notification, even when you queue it. URLs, configuration, and [context values](context.md) come from that code. The methods can't be `async`, so load what they need before you send. A method that can fail, such as one that builds a route URL, may return a `laravel::Result` of its message instead. An error fails the send before any message goes out.
+Channel methods are synchronous, so load any related models or data you need before sending the notification. Because Laravel calls these methods in the handler or job that dispatches the notification, route URLs, configuration, and [context values](context.md) are available directly. If a channel method can fail (such as when generating a route URL), return a `laravel::Result` instead; any error aborts the send before any messages are delivered.
 
-Laravel builds every message before the send's `await` finishes, so a notification may borrow its data, as in `InvoicePaid<'a> { invoice: &'a Invoice }`.
+A notification owns its data, as a [mailable](mail.md#writing-mailables) does, so the [fake](#testing) can keep it for your tests. When you still need a value after sending, clone it into the notification, as in `InvoicePaid { invoice: invoice.clone() }`.
 
 <a name="mail-messages"></a>
 ### Mail messages
@@ -74,7 +74,7 @@ pub struct InvoicePaidEmail {
 }
 ```
 
-Laravel adds the notifiable's address to the email's recipients, so the mailable doesn't name a recipient. [Mail](mail.md#writing-mailables) covers views, subjects, and attachments.
+Laravel automatically attaches the notifiable's email address as the recipient, so the mailable does not need to specify `to`. To learn more about views, subjects, and attachments, check out the [Mail](mail.md#writing-mailables) guide.
 
 <a name="sms-messages"></a>
 ### SMS messages
@@ -92,17 +92,17 @@ fn sms(&self, _user: &User) -> sms::Message {
 <a name="slack-messages"></a>
 ### Slack messages
 
-`slack` returns a [`slack::Message`](slack.md#writing-messages), with blocks such as sections and buttons. Slack messages usually go to a team's channel rather than to one user. Say your application has a `Team` model with a `slack_channel_id` column. This second impl sends `InvoicePaid` to teams:
+`slack` returns a [`slack::Message`](slack.md#writing-messages), with blocks such as sections and buttons. Slack messages usually go to a team's channel rather than to one user. For example, suppose your application has a `Team` model with a `slack_channel_id` column:
 
 ```rust
 use laravel::notification;
+use laravel::prelude::*;
 use laravel::slack::{Button, Message, Section};
-use laravel::url;
 
 #[notification]
 impl InvoicePaid {
     fn slack(&self, _team: &Team) -> laravel::Result<Message> {
-        let url = url::route(invoices::show, [("invoice", self.invoice.id)])?;
+        let url = route!(invoices::show, &self.invoice)?;
         let amount = format!("${:.2}", self.invoice.total as f64 / 100.0);
 
         Ok(Message::new(format!("Invoice #{} is paid", self.invoice.id))
@@ -112,12 +112,12 @@ impl InvoicePaid {
 }
 ```
 
-The message goes to the team's [Slack route](#notifiables). See [Slack](slack.md) to set up your Slack app and to run your code when someone clicks a button.
+The message goes to the team's [Slack route](#notifiables). To set up your Slack app and handle button clicks, check out the [Slack guide](slack.md).
 
 <a name="notifiables"></a>
 ## Notifiables
 
-A notifiable is a type that receives notifications, such as `User` or `Team`. For each channel it receives, implement `ReceivesMail`, `ReceivesSms`, or `ReceivesSlack` to give its email address, phone number, or [Slack route](slack.md#routing-notifications). Say your users table has a nullable `phone` column:
+A notifiable is a type that receives notifications, such as `User` or `Team`. For each channel it supports, implement `ReceivesMail`, `ReceivesSms`, or `ReceivesSlack` to provide its email address, phone number, or [Slack route](slack.md#routing-notifications). Suppose your users table has a nullable `phone` column:
 
 ```rust
 use laravel::mail::Address;
@@ -151,37 +151,46 @@ A notifiable needs an implementation for every channel its notifications build. 
 <a name="sending-notifications"></a>
 ## Sending notifications
 
-To send a notification, name its notifiables with `notification::to`, then call `queue` or `send`. Most handlers should [queue](#queueing-notifications) their notifications, as they queue email, so the response doesn't wait for each provider. This handler charges an invoice and tells the customer:
+To send a notification, specify its recipients with `notification::to`, then call `queue` or `send`. Most handlers should [queue](#queueing-notifications) notifications so HTTP responses don't wait on external providers. This handler charges an invoice and notifies the customer:
 
 ```rust
 use laravel::notification;
 use laravel::prelude::*;
 
+use crate::models::Invoice;
 use crate::notifications::InvoicePaid;
 
 pub async fn pay(Params(id): Params<i64>) -> laravel::Result<Redirect> {
-    let invoice = Invoice::find_or_fail(id).await?;
-    let customer = User::find_or_fail(invoice.user_id).await?;
+    let invoice = Invoice::query()
+        .with(Invoice::user)
+        .find_or_fail(id)
+        .await?;
 
     // Charge the invoice...
 
-    notification::to(&customer).queue(InvoicePaid { invoice }).await?;
+    notification::to(&invoice.user)
+        .queue(InvoicePaid { invoice: invoice.clone() })
+        .await?;
 
     Ok(Redirect::back())
 }
 ```
 
-`send` sends the messages now and waits for each provider to accept them. `to` accepts a reference to one notifiable, a slice or `Vec` of notifiables, a `Vec` of references, or an [`Authenticated<User>`](authentication.md#retrieving-the-logged-in-user). To tell every team at once:
+`send` delivers messages immediately and waits for each provider to accept them. `to` accepts a reference to a single notifiable, a slice or `Vec` of notifiables, a `Vec` of references, an [`Authenticated<User>`](authentication.md#retrieving-the-logged-in-user), or a loaded [relationship](model-relationships.md#eager-loading) such as `&invoice.user` or `&team.members`. To notify multiple teams at once:
+
+```rust
+let teams = Team::all().await?;
+
+notification::to(&teams).send(WeeklySummary { report }).await?;
+```
+
+When a single notification implements `#[notification]` for more than one notifiable type, Rust can't infer the target type from `&Vec<T>`, `&Authenticated<T>`, or a loaded relationship wrapper. In that case, pass a slice or dereference the wrapper instead:
 
 ```rust
 let teams = Team::all().await?;
 
 notification::to(teams.as_slice()).send(InvoicePaid { invoice }).await?;
 ```
-
-When a notification has impls for more than one notifiable type, as `InvoicePaid` does for users and teams, Rust can't infer the notifiable type from `&teams` or from an `Authenticated<User>`. Pass a slice, as above, or the user inside the `Authenticated`, as in `notification::to(&*user)`. A notification with one notifiable type accepts `&teams` and `&user` directly.
-
-Both `queue` and `send` build every message for every notifiable before they send any, so a template error or an invalid phone number sends nothing. Email goes through the default mailer, and text messages through the default SMS sender. If a provider rejects a message during `send`, the send stops and returns its error, and the messages before it stay sent.
 
 <a name="queueing-notifications"></a>
 ### Queueing notifications
@@ -200,12 +209,14 @@ notification::to(&user)
 
 `queue` dispatches one job for each notifiable and channel, as [queued mail](mail.md#queueing-mail) and [queued SMS](sms.md#queueing-messages) do. Three users and two channels make six jobs, and a failed text message retries only that text message, never the email.
 
-Without `on_connection` and `on_queue`, email jobs use `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`, text message jobs use `SMS_QUEUE_CONNECTION` and `SMS_QUEUE`, and Slack and package channel jobs use the default connection and queue. Inside a database transaction, the jobs wait for the commit, and a rollback discards them.
+Without `on_connection` and `on_queue`, email jobs use `MAIL_QUEUE_CONNECTION` and `MAIL_QUEUE`, text message jobs use `SMS_QUEUE_CONNECTION` and `SMS_QUEUE`, and Slack and package channel jobs use the default connection and queue.
+
+If you queue a notification inside a [database transaction](database.md#transactions), Laravel waits to dispatch the jobs until the transaction commits. If the transaction rolls back, the queued notifications are discarded so users are never notified about changes that were not saved.
 
 <a name="choosing-channels"></a>
 ## Choosing channels for each notifiable
 
-By default, every notifiable receives every channel the notification has. Some users would rather not get a text message for every invoice. To let them choose, add a `channels` method that picks the channels each notifiable receives. Say your users table has an `sms_alerts` column that users set on their settings page:
+By default, a notification is delivered on every channel defined in its `#[notification]` block. However, you may want to let individual users opt in or out of specific channels, or decide which channels to use based on the notification's data. To control delivery per recipient, add a `channels` method to your notification. For example, suppose your users table has an `sms_alerts` column configured on a settings page:
 
 ```rust
 use laravel::notification;
@@ -235,7 +246,7 @@ Your users may want notifications where Laravel has no channel, such as Discord.
 <a name="sending-through-a-package-channel"></a>
 ### Sending through a package channel
 
-To send through a package channel, mark a method in your `#[notification]` impl with `#[via(..)]` and the channel's type. Say a `discord_notifications` package provides a `Discord` channel, which sends a `DiscordMessage` to a webhook URL:
+To send through a package channel, annotate a method in your `#[notification]` impl with `#[via(..)]` and the channel type. For example, suppose a `discord_notifications` package provides a `Discord` channel sending a `DiscordMessage` to a webhook URL:
 
 ```rust
 use discord_notifications::{Discord, DiscordMessage};
@@ -253,7 +264,7 @@ impl InvoicePaid {
 }
 ```
 
-The notifiable implements `Receives<Discord>`, whose `route` method returns where it receives the channel. The package decides the route's type. Say your users table has a nullable `discord_webhook_url` column:
+The notifiable implements `Receives<Discord>`, whose `route` method returns the destination value defined by the package. Suppose your users table has a nullable `discord_webhook_url` column:
 
 ```rust
 impl Receives<Discord> for User {
@@ -263,7 +274,28 @@ impl Receives<Discord> for User {
 }
 ```
 
-A `channels` method adds a package channel like any other, as in `channels.add(Discord)`.
+As with built-in channels, a package channel is included by default whenever `Receives<Discord>::route` returns `Some`. If your notification defines a [`channels`](#choosing-channels) method to select channels per recipient, include the package channel by passing its channel type to `channels.add`:
+
+```rust
+use discord_notifications::Discord;
+use laravel::notification;
+use laravel::notification::{Mail, Selected};
+
+#[notification]
+impl InvoicePaid {
+    // `mail`, `sms`, and `discord` as before...
+
+    fn channels(&self, user: &User, channels: &mut Selected<Self, User>) {
+        channels.add(Mail);
+
+        if user.discord_alerts {
+            channels.add(Discord);
+        }
+    }
+}
+```
+
+Passing a channel type to `channels.add` is type-checked: the code will only compile if the notification defines a `#[via(Discord)]` method and the notifiable implements `Receives<Discord>`.
 
 <a name="writing-a-channel"></a>
 ### Writing a channel
@@ -273,6 +305,7 @@ A channel is a unit struct with `#[notification::channel]` on its `impl`. The `i
 ```rust
 use laravel::http::client;
 use laravel::notification;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy)]
 pub struct Discord;
@@ -298,7 +331,10 @@ impl Discord {
 
     fn check(message: &DiscordMessage) -> laravel::Result<()> {
         if message.content.chars().count() > 2000 {
-            return Err(laravel::abort_with(500, "a Discord message holds at most 2,000 characters"));
+            return Err(laravel::abort_with(
+                500,
+                "a Discord message holds at most 2,000 characters",
+            ));
         }
 
         Ok(())
@@ -310,7 +346,18 @@ impl Discord {
 
 The optional `check` function runs on each message as the notification builds it. A message the provider would refuse then fails in the code that sends it, and in your tests, rather than on the queue worker. Use it for limits the provider documents, such as Discord's 2,000 characters.
 
-The queue stores the channel's jobs under its `name`, so pick a name that stays the same when you move or rename the type.
+When you queue a notification for a custom channel, Laravel records the channel's `name` in the queued job payload so workers know which channel's `send` function to invoke. If you omit `name`, Laravel defaults to the struct's full Rust module path (such as `discord_notifications::channels::Discord`).
+
+Giving your channel an explicit `name` decouples queued jobs from your module layout. That way, if you later move the struct to another module or rename it, jobs already sitting in the queue continue to run without failing:
+
+```rust
+#[notification::channel(name = "discord")]
+impl DiscordWebhook {
+    async fn send(webhook_url: String, message: DiscordMessage) -> laravel::Result<()> {
+        // ...
+    }
+}
+```
 
 <a name="testing"></a>
 ## Testing
@@ -324,32 +371,61 @@ use laravel::testing::prelude::*;
 
 #[laravel::test]
 async fn paying_an_invoice_notifies_the_customer(app: Application) -> laravel::Result<()> {
-    let user = create!(User { name: "Taylor", email: "taylor@laravel.com", password: "password" }).await?;
+    let user = create!(User {
+        name: "Taylor",
+        email: "taylor@laravel.com",
+        password: "password",
+    })
+    .await?;
+
     let invoice = create!(Invoice { user_id: user.id, total: 120_000 }).await?;
+
     let notifications = notification::fake();
 
-    app.post(&format!("/invoices/{}/pay", invoice.id)).await.assert_redirect();
+    app.post(format!("/invoices/{}/pay", invoice.id)).await.assert_redirect();
 
-    notifications.assert_sent_to::<InvoicePaid>(&user);
-    notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| sent.sms().is_none());
+    notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| {
+        sent.notification().invoice.id == invoice.id && sent.sms().is_none()
+    });
 
     Ok(())
 }
 ```
 
-The fake records one `SentNotification` for each notifiable and passes it to predicates. `mail()` returns the rendered email, `sms()` the text message, and `message::<Slack>()` or `message::<Discord>()` the message on that channel. Each returns `None` when the notifiable didn't receive the channel, as Taylor, with no phone number, didn't receive the text message above.
-
-If your handler also tells the customer's team, create the team in the test and check its Slack message:
+Every `SentNotification` passed to a predicate exposes the original notification via `notification()`, along with `queued()` to check whether it was queued rather than sent synchronously. You can also inspect the rendered email with `mail()` or the mailable struct that built it with `mailable::<M>()`:
 
 ```rust
+notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| {
+    sent.queued()
+        && sent
+            .mail()
+            .is_some_and(|email| email.subject() == format!("Invoice #{} is paid", invoice.id))
+        && sent.mailable::<InvoicePaidEmail>().is_some_and(|mail| mail.name == user.name)
+});
+```
+
+Each channel accessor returns `None` when that channel was skipped for the notifiable (for example, Taylor above has no phone number, so `sent.sms()` is `None`). When an SMS was sent, use `sms()` to inspect the message:
+
+```rust
+notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| {
+    sent.sms().is_some_and(|sms| sms.text().contains("Thanks!"))
+});
+```
+
+For Slack and custom package channels, pass the channel type to `message::<C>()` to inspect the built message:
+
+```rust
+use discord_notifications::Discord;
 use laravel::notification::Slack;
 
-let team = create!(Team { slack_channel_id: "C0123ABCDEF" }).await?;
-
-// Pay the invoice...
-
 notifications.assert_sent_to_where::<InvoicePaid>(&team, |sent| {
-    sent.message::<Slack>().is_some_and(|message| message.text().contains(&format!("Invoice #{}", invoice.id)))
+    sent.message::<Slack>()
+        .is_some_and(|message| message.text().contains(&format!("Invoice #{}", invoice.id)))
+});
+
+notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| {
+    sent.message::<Discord>()
+        .is_some_and(|message| message.content.contains(&format!("Invoice #{}", invoice.id)))
 });
 ```
 
@@ -365,8 +441,8 @@ The fake has these assertions:
 | `assert_sent_times::<T>(count)` | Notifications of type `T` reached exactly `count` notifiables |
 | `assert_not_sent::<T>()` | No notification of type `T` was sent or queued |
 | `assert_nothing_sent()` | No notification was sent or queued |
-| `sent::<T>()` | Each `SentNotification` of type `T`, in order |
+| `sent::<T>()` | Each `SentNotification` of type `T` with its notification, in order |
 
-The fake records sent and queued notifications alike. `SentNotification::queued()` tells them apart.
+The fake records both sent and queued notifications; use `SentNotification::queued()` to distinguish between them.
 
-While the notification fake is active, notifications don't reach the [mail fake](mail.md#testing) or the [SMS fake](sms.md#testing). Without it, those fakes record each notification's messages like any other email or text message.
+While the notification fake is active, notifications do not reach the [mail fake](mail.md#testing) or [SMS fake](sms.md#testing). Without it, those fakes record notification messages alongside regular emails and text messages.

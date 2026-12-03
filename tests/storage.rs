@@ -74,6 +74,7 @@ async fn local_files_metadata_json_limits_and_directories(_app: laravel::Applica
     files.sort();
     assert_eq!(files, ["hello.txt", "reports/one.json"]);
     disk.make_directory("empty/child").await.unwrap();
+    disk.make_directory("empty/child").await.unwrap();
     let mut directories = disk.all_directories("").try_collect::<Vec<_>>().await.unwrap();
     directories.sort();
     assert_eq!(directories, ["empty", "empty/child", "reports"]);
@@ -99,15 +100,39 @@ async fn opened_stream_keeps_original_file_and_its_metadata(_app: laravel::Appli
 }
 
 #[laravel::test(app = crate::storage::application)]
+async fn write_stream_accepts_client_chunks_and_read_streams(_app: laravel::Application) {
+    laravel::storage::fake("local").unwrap();
+    let _http = laravel::http::client::fake().with(
+        "https://example.com/export.csv",
+        laravel::http::client::response().body("a,b\n1,2\n"),
+    );
+
+    let response = laravel::http::client::get("https://example.com/export.csv")
+        .stream()
+        .await
+        .unwrap();
+    laravel::storage::write_stream("exports/orders.csv", response.chunks())
+        .await
+        .unwrap();
+    assert_eq!(laravel::storage::get("exports/orders.csv").await.unwrap(), "a,b\n1,2\n");
+
+    let file = laravel::storage::read_stream("exports/orders.csv").await.unwrap();
+    laravel::storage::write_stream("exports/copy.csv", file.stream)
+        .await
+        .unwrap();
+    assert_eq!(laravel::storage::get("exports/copy.csv").await.unwrap(), "a,b\n1,2\n");
+}
+
+#[laravel::test(app = crate::storage::application)]
 async fn failed_and_cancelled_writes_leave_old_file_and_clean_temporary_files(_app: laravel::Application) {
     let (root, manager) = fixture();
     let disk = manager.disk("primary").unwrap();
     disk.put("file.txt", "original").await.unwrap();
     let chunks = futures_util::stream::iter([
         Ok(Bytes::from_static(b"partial")),
-        Err(std::io::Error::other("source failed").into()),
+        Err(std::io::Error::other("source failed")),
     ]);
-    assert!(disk.write_stream("file.txt", Box::pin(chunks)).await.is_err());
+    assert!(disk.write_stream("file.txt", chunks).await.is_err());
     assert_eq!(disk.get("file.txt").await.unwrap(), "original");
 
     let (started, waiting) = tokio::sync::oneshot::channel();
@@ -118,7 +143,7 @@ async fn failed_and_cancelled_writes_leave_old_file_and_clean_temporary_files(_a
             let _ = started.send(());
             std::future::pending::<()>().await;
         };
-        writer.write_stream("file.txt", Box::pin(stream)).await
+        writer.write_stream::<_, laravel::Error>("file.txt", stream).await
     });
     waiting.await.unwrap();
     assert_eq!(disk.files("").try_collect::<Vec<_>>().await.unwrap(), ["file.txt"]);
@@ -166,11 +191,11 @@ fn cancelling_at_write_await_boundaries_never_publishes_partial_contents() {
                     .await
                     .unwrap();
                 let chunks = futures_util::stream::iter([
-                    Ok(Bytes::from_static(b"first-")),
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"first-")),
                     Ok(Bytes::from_static(b"second-")),
                     Ok(Bytes::from_static(b"last")),
                 ]);
-                let mut write = Box::pin(app.scope(async || disk.write_stream("file.txt", Box::pin(chunks)).await));
+                let mut write = Box::pin(app.scope(async || disk.write_stream("file.txt", chunks).await));
                 for poll in 0..polls {
                     if let std::task::Poll::Ready(result) = futures_util::poll!(&mut write) {
                         result.unwrap();
@@ -331,14 +356,14 @@ async fn optional_promotion_failures_are_reported() {
     let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let app = laravel::Application::configure()
         .replace_env(laravel::config::Env::default())
-        .with_exceptions({
+        .with_errors({
             let reported = reported.clone();
-            move |exceptions, _| {
-                exceptions.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
+            move |errors, _| {
+                errors.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
             }
         })
         .create();
-    let (_root, manager) = fixture();
+    let (root, manager) = fixture();
 
     let contents = app
         .scope(async || {
@@ -361,6 +386,11 @@ async fn optional_promotion_failures_are_reported() {
     assert_eq!(contents, "fallback");
     let reported = reported.lock().unwrap();
     assert_eq!(reported.len(), 1, "{reported:?}");
+    let destination = root.path().join("primary/directory.txt");
+    assert!(
+        reported[0].starts_with(&format!("can't write `{}`: ", destination.display())),
+        "{reported:?}"
+    );
 }
 
 #[laravel::test(app = crate::storage::application)]
@@ -373,22 +403,21 @@ async fn copies_and_moves_stream_across_disks_without_promoting_the_source(_app:
     through.copy("source", "copy").await.unwrap();
     assert_eq!(primary.get("copy").await.unwrap(), "contents");
     assert!(primary.missing("source").await.unwrap());
-    fallback.move_to_disk(&primary, "source").to("moved").await.unwrap();
+    fallback.move_to_disk_as(&primary, "source", "moved").await.unwrap();
     assert!(fallback.missing("source").await.unwrap());
     assert_eq!(primary.get("moved").await.unwrap(), "contents");
     primary.put("blocked", "file").await.unwrap();
     fallback.put("source", "keep me").await.unwrap();
     assert!(
         fallback
-            .move_to_disk(&primary, "source")
-            .to("blocked/child")
+            .move_to_disk_as(&primary, "source", "blocked/child")
             .await
             .is_err()
     );
     assert_eq!(fallback.get("source").await.unwrap(), "keep me");
     assert!(primary.move_to("moved", "./moved").await.is_err());
     assert_eq!(primary.get("moved").await.unwrap(), "contents");
-    assert!(through.move_to_disk(&primary, "source").to("source").await.is_err());
+    assert!(through.move_to_disk(&primary, "source").await.is_err());
     assert_eq!(fallback.get("source").await.unwrap(), "keep me");
     through.move_to("source", "renamed").await.unwrap();
     assert_eq!(primary.get("renamed").await.unwrap(), "keep me");
@@ -499,12 +528,7 @@ async fn local_confinement_rejects_symlink_escapes_and_identity_aliases(_app: la
     .unwrap();
     assert!(disk.copy("real/file.txt", "hardlink").await.is_err());
     let alias = manager.build(LocalDisk::new(root.path().join("primary"))).unwrap();
-    assert!(
-        disk.move_to_disk(&alias, "real/file.txt")
-            .to("real/file.txt")
-            .await
-            .is_err()
-    );
+    assert!(disk.move_to_disk(&alias, "real/file.txt").await.is_err());
     assert_eq!(disk.get("real/file.txt").await.unwrap(), "safe");
     for path in [
         "../outside",
@@ -539,6 +563,8 @@ async fn fakes_are_isolated_and_reject_late_installation(_app: laravel::Applicat
     let (_other_root, other_manager) = fixture();
     let other = other_manager.fake("primary").unwrap();
     other.assert_missing("file").await;
+    let unknown = other_manager.fake("unknown").unwrap_err();
+    assert_eq!(unknown.to_string(), "disk `unknown` isn't defined");
 }
 
 #[cfg(feature = "s3")]
@@ -566,6 +592,65 @@ async fn s3_lookup_and_presigning_are_offline_and_acl_free(_app: laravel::Applic
     assert!(!signed.url.contains("x-amz-acl"));
 }
 
+#[laravel::test(app = crate::storage::application)]
+async fn laravel_cloud_disks_presign_offline_and_only_public_buckets_have_urls(_app: laravel::Application) {
+    use laravel::config::filesystems::LaravelCloudDisk;
+    let (_root, manager) = fixture();
+    let private = manager
+        .build(LaravelCloudDisk::new(
+            "fls-private",
+            "http://127.0.0.1:1",
+            "test-key",
+            "test-secret",
+        ))
+        .unwrap();
+    let upload = private
+        .temporary_upload_url("folder/a b.txt", std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(upload.method, http::Method::PUT);
+    assert!(upload.headers.is_empty());
+    let url = url::Url::parse(&upload.url).unwrap();
+    assert_eq!(url.path(), "/fls-private/folder/a%20b.txt");
+    let query = url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(query["X-Amz-Expires"], "60");
+    assert_eq!(query["X-Amz-SignedHeaders"], "host");
+    assert!(
+        query["X-Amz-Credential"].starts_with("test-key/")
+            && query["X-Amz-Credential"].ends_with("/auto/s3/aws4_request")
+    );
+    assert_eq!(query["X-Amz-Signature"].len(), 64);
+    let download = private
+        .temporary_url("folder/a b.txt", std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_ne!(download, upload.url);
+    let too_long = private
+        .temporary_url("folder/a b.txt", std::time::Duration::from_secs(8 * 24 * 60 * 60))
+        .await
+        .unwrap_err();
+    assert!(too_long.to_string().contains("seven days"), "{too_long}");
+    assert!(private.url("avatar.png").await.is_err());
+
+    let public = manager
+        .build(
+            LaravelCloudDisk::new("fls-public", "http://127.0.0.1:1", "test-key", "test-secret")
+                .public_url("https://fls-public.laravel.cloud/"),
+        )
+        .unwrap();
+    assert_eq!(
+        public.url("avatars/a b.png").await.unwrap(),
+        "https://fls-public.laravel.cloud/avatars/a%20b.png"
+    );
+    let missing_bucket = manager
+        .build(LaravelCloudDisk::new("", "http://127.0.0.1:1", "key", "secret"))
+        .unwrap_err();
+    assert_eq!(
+        missing_bucket.to_string(),
+        "the disk configuration is invalid: Laravel Cloud disks need a bucket"
+    );
+}
+
 #[tokio::test]
 async fn application_helpers_share_fakes_only_with_their_application() {
     use laravel::{Application, config::Env, storage};
@@ -587,8 +672,7 @@ async fn application_helpers_share_fakes_only_with_their_application() {
         .await;
 }
 
-#[cfg(feature = "s3")]
-mod s3_protocol {
+mod bucket_protocol {
     use super::*;
     use axum::{
         body::{Body, to_bytes},
@@ -596,8 +680,43 @@ mod s3_protocol {
         response::Response,
     };
     use http::{Method, StatusCode, header};
-    use laravel::config::filesystems::{S3Credentials, S3Disk};
+    use laravel::config::filesystems::{DiskConfig, LaravelCloudDisk};
     use std::sync::{Arc, Mutex};
+
+    /// The drivers that speak S3's protocol, which each test runs against.
+    const DRIVERS: &[Driver] = &[
+        #[cfg(feature = "s3")]
+        Driver::S3,
+        Driver::LaravelCloud,
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Driver {
+        #[cfg(feature = "s3")]
+        S3,
+        LaravelCloud,
+    }
+
+    impl Driver {
+        fn config(self, endpoint: &str, bucket: &str) -> DiskConfig {
+            match self {
+                #[cfg(feature = "s3")]
+                Self::S3 => {
+                    use laravel::config::filesystems::{S3Credentials, S3Disk};
+                    let mut config = S3Disk::new(bucket, "us-east-1");
+                    config.endpoint = Some(endpoint.into());
+                    config.path_style = true;
+                    config.credentials = Some(S3Credentials {
+                        access_key: "test".into(),
+                        secret_key: "test-secret".into(),
+                        session_token: None,
+                    });
+                    config.into()
+                }
+                Self::LaravelCloud => LaravelCloudDisk::new(bucket, endpoint, "test", "test-secret").into(),
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Recording {
@@ -629,21 +748,19 @@ mod s3_protocol {
             Self { url, recording, task }
         }
 
-        fn disk(&self, manager: &StorageManager, bucket: &str) -> Disk {
-            let mut config = S3Disk::new(bucket, "us-east-1");
-            config.endpoint = Some(self.url.clone());
-            config.path_style = true;
-            config.credentials = Some(S3Credentials {
-                access_key: "test".into(),
-                secret_key: "test-secret".into(),
-                session_token: None,
-            });
-            manager.build(config).unwrap()
+        fn disk(&self, manager: &StorageManager, driver: Driver, bucket: &str) -> Disk {
+            manager.build(driver.config(&self.url, bucket)).unwrap()
         }
     }
 
     async fn handle(State(recording): State<Arc<Mutex<Recording>>>, request: Request) -> Response {
         assert!(!request.headers().contains_key("x-amz-acl"));
+        assert!(
+            request.headers()[header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 ")
+        );
         let method = request.method().clone();
         let uri = request.uri().to_string();
         let path = request.uri().path().to_owned();
@@ -727,186 +844,273 @@ mod s3_protocol {
 
     #[laravel::test(app = crate::storage::application)]
     async fn cross_endpoint_move_transfers_contents_and_listing_paginates(_app: laravel::Application) {
-        let (_root, manager) = fixture();
-        let server = Server::start().await;
-        let other = Server::start().await;
-        let source = server.disk(&manager, "source");
-        let destination = other.disk(&manager, "target");
-        assert_eq!(source.metadata("file").await.unwrap().size, 7);
-        assert!(source.get("missing").await.unwrap_err().is::<NotFound>());
-        source.move_to_disk(&destination, "file").to("file").await.unwrap();
-        let files = destination.all_files("").try_collect::<Vec<_>>().await.unwrap();
-        assert_eq!(files, ["first.txt", "second.txt"]);
-        let recording = server.recording.lock().unwrap();
-        assert!(
-            recording
+        for &driver in DRIVERS {
+            let (_root, manager) = fixture();
+            let server = Server::start().await;
+            let other = Server::start().await;
+            let source = server.disk(&manager, driver, "source");
+            let destination = other.disk(&manager, driver, "target");
+            assert_eq!(source.metadata("file").await.unwrap().size, 7);
+            assert!(source.get("missing").await.unwrap_err().is::<NotFound>());
+            source.move_to_disk(&destination, "file").await.unwrap();
+            let files = destination.all_files("").try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(files, ["first.txt", "second.txt"]);
+            let recording = server.recording.lock().unwrap();
+            assert!(
+                recording
+                    .requests
+                    .iter()
+                    .any(|(method, uri, _)| *method == Method::DELETE && uri.split('?').next() == Some("/source/file"))
+            );
+            let recording = other.recording.lock().unwrap();
+            let (_, _, contents) = recording
                 .requests
                 .iter()
-                .any(|(method, uri, _)| *method == Method::DELETE && uri.split('?').next() == Some("/source/file"))
-        );
-        let recording = other.recording.lock().unwrap();
-        let (_, _, contents) = recording
-            .requests
-            .iter()
-            .find(|(method, uri, _)| *method == Method::PUT && uri.split('?').next() == Some("/target/file"))
-            .unwrap();
-        assert_eq!(contents, "payload");
+                .find(|(method, uri, _)| *method == Method::PUT && uri.split('?').next() == Some("/target/file"))
+                .unwrap();
+            assert_eq!(contents, "payload");
+        }
     }
 
     #[tokio::test]
-    async fn http_ranges_request_only_selected_s3_bytes_and_reject_changed_objects() {
-        use laravel::testing::MakesHttpRequests;
+    async fn http_ranges_request_only_selected_bucket_bytes_and_reject_changed_objects() {
+        for &driver in DRIVERS {
+            use laravel::testing::MakesHttpRequests;
 
-        let (_root, manager) = fixture();
-        let server = Server::start().await;
-        let disk = server.disk(&manager, "source");
-        let app = laravel::Application::configure()
-            .replace_env(laravel::config::Env::default())
-            .with_config(|config, _| {
-                config.app.key = Some(laravel::crypt::Encrypter::generate_key(
-                    laravel::crypt::Cipher::Aes256Cbc,
-                ));
-                config.session.driver = laravel::config::session::Driver::Memory;
-            })
-            .with_routing(move |routing, _| {
-                routing.web(move |route| {
-                    for path in ["file", "replaced", "wrong-range"] {
-                        let disk = disk.clone();
-                        route.get(&format!("/{path}"), move || {
+            let (_root, manager) = fixture();
+            let server = Server::start().await;
+            let disk = server.disk(&manager, driver, "source");
+            let app = laravel::Application::configure()
+                .replace_env(laravel::config::Env::default())
+                .with_config(|config, _| {
+                    config.app.key = Some(laravel::crypt::Encrypter::generate_key(
+                        laravel::crypt::Cipher::Aes256Cbc,
+                    ));
+                    config.session.driver = laravel::config::session::Driver::Memory;
+                })
+                .with_routing(move |routing, _| {
+                    routing.web(move |route| {
+                        for path in ["file", "replaced", "wrong-range"] {
                             let disk = disk.clone();
-                            async move { disk.response(path) }
-                        });
-                    }
-                });
-            })
-            .create();
-        for (range, content_range, body) in [
-            ("bytes=2-4", "bytes 2-4/7", "ylo"),
-            ("bytes=-2", "bytes 5-6/7", "ad"),
-            ("bytes=4-", "bytes 4-6/7", "oad"),
-            ("bytes=5-99", "bytes 5-6/7", "ad"),
-        ] {
-            let response = app.get("/file").header("range", range).await;
-            response
-                .assert_status(206)
-                .assert_header("content-range", content_range);
-            assert_eq!(response.text(), body);
+                            route.get(&format!("/{path}"), move || {
+                                let disk = disk.clone();
+                                async move { disk.response(path) }
+                            });
+                        }
+                    });
+                })
+                .create();
+            for (range, content_range, body) in [("bytes=2-4", "bytes 2-4/7", "ylo"), ("bytes=-2", "bytes 5-6/7", "ad")]
+            {
+                let response = app.get("/file").header("range", range).await;
+                response
+                    .assert_status(206)
+                    .assert_header("content-range", content_range);
+                assert_eq!(response.text(), body);
+            }
+            assert_eq!(
+                server.recording.lock().unwrap().ranges,
+                [
+                    ("bytes=2-4".into(), "\"original\"".into()),
+                    ("bytes=5-6".into(), "\"original\"".into()),
+                ]
+            );
+            app.get("/file")
+                .header("range", "bytes=7-")
+                .await
+                .assert_status(416)
+                .assert_header("content-range", "bytes */7");
+            for path in ["/replaced", "/wrong-range"] {
+                app.get(path).header("range", "bytes=2-4").await.assert_status(500);
+            }
+            let full = app
+                .get("/file")
+                .header("range", "bytes=2-4")
+                .header("if-range", "\"old\"")
+                .await;
+            full.assert_ok();
+            assert_eq!(full.text(), "payload");
+
+            server.recording.lock().unwrap().requests.clear();
+            let head = app.request(Method::HEAD, "/file").await;
+            head.assert_ok().assert_header("content-length", "7");
+            assert_eq!(head.text(), "");
+            let requests = server.recording.lock().unwrap();
+            assert_eq!(requests.requests.len(), 1, "{:?}", requests.requests);
+            assert_eq!(requests.requests[0].0, Method::HEAD);
         }
-        assert_eq!(
-            server.recording.lock().unwrap().ranges,
-            [
-                ("bytes=2-4".into(), "\"original\"".into()),
-                ("bytes=5-6".into(), "\"original\"".into()),
-                ("bytes=4-6".into(), "\"original\"".into()),
-                ("bytes=5-6".into(), "\"original\"".into()),
-            ]
-        );
-        app.get("/file")
-            .header("range", "bytes=7-")
-            .await
-            .assert_status(416)
-            .assert_header("content-range", "bytes */7");
-        for path in ["/replaced", "/wrong-range"] {
-            app.get(path).header("range", "bytes=2-4").await.assert_status(500);
+    }
+
+    #[laravel::test(app = crate::storage::application)]
+    async fn read_through_primary_hits_use_a_single_request(_app: laravel::Application) {
+        for &driver in DRIVERS {
+            let root = tempfile::tempdir().unwrap();
+            let server = Server::start().await;
+            let mut config = Filesystems::default();
+            config.add_disk("primary", driver.config(&server.url, "primary"));
+            config.add_disk("fallback", LocalDisk::new("fallback"));
+            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
+            let manager = StorageManager::new(&config, root.path());
+            let through = manager.disk("through").unwrap();
+
+            assert_eq!(through.metadata("file").await.unwrap().size, 7);
+            {
+                let mut recording = server.recording.lock().unwrap();
+                assert_eq!(recording.requests.len(), 1, "{:?}", recording.requests);
+                assert_eq!(recording.requests[0].0, Method::HEAD);
+                recording.requests.clear();
+            }
+
+            assert_eq!(through.get("file").await.unwrap(), "payload");
+            let recording = server.recording.lock().unwrap();
+            assert_eq!(recording.requests.len(), 1, "{:?}", recording.requests);
+            assert_eq!(recording.requests[0].0, Method::GET);
         }
-        let full = app
-            .get("/file")
-            .header("range", "bytes=2-4")
-            .header("if-range", "\"old\"")
-            .await;
-        full.assert_ok();
-        assert_eq!(full.text(), "payload");
     }
 
     #[laravel::test(app = crate::storage::application)]
     async fn read_error_on_existing_primary_never_reads_fallback(_app: laravel::Application) {
-        let root = tempfile::tempdir().unwrap();
-        let server = Server::start().await;
-        let mut config = Filesystems::default();
-        let mut primary = S3Disk::new("primary", "us-east-1");
-        primary.endpoint = Some(server.url.clone());
-        primary.path_style = true;
-        primary.credentials = Some(S3Credentials {
-            access_key: "test".into(),
-            secret_key: "test-secret".into(),
-            session_token: None,
-        });
-        config.add_disk("primary", primary);
-        config.add_disk("fallback", LocalDisk::new("fallback"));
-        config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-        let manager = StorageManager::new(&config, root.path());
-        manager
-            .disk("fallback")
-            .unwrap()
-            .put("failure", "must not be served")
-            .await
-            .unwrap();
-        let error = manager.disk("through").unwrap().get("failure").await.unwrap_err();
-        assert!(!error.is::<NotFound>());
-        assert_eq!(error.status(), 500);
-        let recording = server.recording.lock().unwrap();
-        assert!(
-            recording
-                .requests
-                .iter()
-                .any(|(method, uri, _)| method == Method::GET && uri.starts_with("/primary/failure"))
-        );
-        assert!(
-            recording
-                .requests
-                .iter()
-                .all(|(method, _, _)| method == Method::GET || method == Method::HEAD)
-        );
+        for &driver in DRIVERS {
+            let root = tempfile::tempdir().unwrap();
+            let server = Server::start().await;
+            let mut config = Filesystems::default();
+            config.add_disk("primary", driver.config(&server.url, "primary"));
+            config.add_disk("fallback", LocalDisk::new("fallback"));
+            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
+            let manager = StorageManager::new(&config, root.path());
+            manager
+                .disk("fallback")
+                .unwrap()
+                .put("failure", "must not be served")
+                .await
+                .unwrap();
+            let error = manager.disk("through").unwrap().get("failure").await.unwrap_err();
+            assert!(!error.is::<NotFound>());
+            assert_eq!(error.status(), 500);
+            let recording = server.recording.lock().unwrap();
+            assert!(
+                recording
+                    .requests
+                    .iter()
+                    .any(|(method, uri, _)| method == Method::GET && uri.starts_with("/primary/failure"))
+            );
+            assert!(
+                recording
+                    .requests
+                    .iter()
+                    .all(|(method, _, _)| method == Method::GET || method == Method::HEAD)
+            );
+        }
     }
 
     #[laravel::test(app = crate::storage::application)]
     async fn cancelled_multipart_upload_is_aborted_without_completing(_app: laravel::Application) {
-        let (_root, manager) = fixture();
-        let server = Server::start().await;
-        let disk = server.disk(&manager, "target");
-        let (started, waiting) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let stream = async_stream::try_stream! {
-                yield Bytes::from(vec![b'a'; 8 * 1024 * 1024]);
-                let _ = started.send(());
-                std::future::pending::<()>().await;
-            };
-            disk.write_stream("large", Box::pin(stream)).await
-        });
-        waiting.await.unwrap();
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let aborted = server
-                    .recording
-                    .lock()
-                    .unwrap()
+        for &driver in DRIVERS {
+            let (_root, manager) = fixture();
+            let server = Server::start().await;
+            let disk = server.disk(&manager, driver, "target");
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let stream = async_stream::try_stream! {
+                    yield Bytes::from(vec![b'a'; 8 * 1024 * 1024]);
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                };
+                disk.write_stream::<_, laravel::Error>("large", stream).await
+            });
+            waiting.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let aborted = server
+                        .recording
+                        .lock()
+                        .unwrap()
+                        .requests
+                        .iter()
+                        .any(|(method, uri, _)| method == Method::DELETE && uri.contains("uploadId="));
+                    if aborted {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let recording = server.recording.lock().unwrap();
+            assert!(
+                recording
                     .requests
                     .iter()
-                    .any(|(method, uri, _)| method == Method::DELETE && uri.contains("uploadId="));
-                if aborted {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let recording = server.recording.lock().unwrap();
-        assert!(
-            recording
-                .requests
-                .iter()
-                .any(|(method, uri, body)| method == Method::PUT
-                    && uri.contains("partNumber=1")
-                    && body.len() == 8 * 1024 * 1024)
-        );
-        assert!(
-            !recording
-                .requests
-                .iter()
-                .any(|(method, uri, _)| method == Method::POST && uri.contains("uploadId="))
-        );
+                    .any(|(method, uri, body)| method == Method::PUT
+                        && uri.contains("partNumber=1")
+                        && body.len() == 8 * 1024 * 1024)
+            );
+            assert!(
+                !recording
+                    .requests
+                    .iter()
+                    .any(|(method, uri, _)| method == Method::POST && uri.contains("uploadId="))
+            );
+        }
     }
+}
+
+#[laravel::test(app = crate::storage::application)]
+async fn errors_point_to_the_call_that_returned_them(_app: laravel::Application) {
+    let (_root, manager) = fixture();
+    let disk = manager.disk("primary").unwrap();
+    let through = manager.disk("through").unwrap();
+    disk.put("hello.txt", "hello").await.unwrap();
+    let at = |error: &laravel::Error| error.location().map(|location| (location.file(), location.line()));
+
+    let line = line!() + 1;
+    let error = disk.get("nope/missing.txt").await.unwrap_err();
+    assert!(error.is::<NotFound>());
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.get("../../.env").await.unwrap_err();
+    assert!(error.is::<InvalidPath>());
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = through.get("nope/missing.txt").await.unwrap_err();
+    assert!(error.is::<NotFound>());
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.get_with_limit("hello.txt", 2).await.unwrap_err();
+    assert!(error.is::<TooLarge>());
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.json::<serde_json::Value>("hello.txt").await.unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.size("missing.txt").await.unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.copy("missing.txt", "copy.txt").await.unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.put("/absolute", "no").await.unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = disk.download("../outside").unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = manager.disk("unknown").unwrap_err();
+    assert_eq!(at(&error), Some((file!(), line)));
+
+    let line = line!() + 1;
+    let error = laravel::storage::get("nope/missing.txt").await.unwrap_err();
+    assert!(error.is::<NotFound>());
+    assert_eq!(at(&error), Some((file!(), line)));
 }

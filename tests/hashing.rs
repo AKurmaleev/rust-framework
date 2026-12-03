@@ -91,7 +91,7 @@ fn rounds_set_out_of_range_in_code_stop_the_application_from_starting() {
 #[test]
 fn stored_hashes_are_redacted_in_debug_output() {
     #[derive(Debug)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "the test reads the fields only through `Debug`")]
     struct User {
         email: String,
         password: PasswordHash,
@@ -138,17 +138,17 @@ async fn stored_hashes_bind_and_decode_as_text() -> laravel::Result<()> {
         .select_one_as::<User>()
         .await?
         .unwrap();
-    let pool = connection.typed::<db::sqlx::Sqlite>()?.pool().await?;
+    let mut native_connection = connection.typed::<db::sqlx::Sqlite>()?.acquire().await?;
     let native: PasswordHash = db::sqlx::query_scalar("SELECT password FROM users")
-        .fetch_one(&pool)
+        .fetch_one(&mut *native_connection)
         .await?;
     db::sqlx::query("INSERT INTO users (password) VALUES (?)")
         .bind(&native)
-        .execute(&pool)
+        .execute(&mut *native_connection)
         .await?;
     let count: i64 = db::sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE password = ?")
         .bind(native.clone())
-        .fetch_one(&pool)
+        .fetch_one(&mut *native_connection)
         .await?;
 
     assert_eq!(user.password, password);

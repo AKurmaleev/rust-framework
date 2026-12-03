@@ -39,7 +39,7 @@ async fn calendar_rules_match_classic_or_the_explicit_date_policy() {
             rules = rules.nullable("event_date");
         }
         let actual = errors(rules, fixture["input"].clone()).await;
-        let expected = fixture.get("omega_errors").unwrap_or(&fixture["errors"]);
+        let expected = fixture.get("expected_errors").unwrap_or(&fixture["errors"]);
         if actual != *expected {
             failures.push(format!("{name} {}: {actual} != {expected}", fixture["input"]));
         }
@@ -53,24 +53,23 @@ struct Booking {
     #[serde(alias = "arrival")]
     #[validate(required, date, label = "arrival date")]
     starts_on: Date,
-    #[validate(required, date, after_or_equal("starts_on"), label = "departure date")]
+    #[validate(required, date, after_or_equal(starts_on), label = "departure date")]
     ends_on: Date,
-    #[validate(before("starts_on"))]
+    #[validate(before(starts_on))]
     earlier: Option<Date>,
-    #[validate(after("ends_on"))]
+    #[validate(after(ends_on))]
     later: Option<Date>,
-    #[validate(before_or_equal("ends_on"))]
+    #[validate(before_or_equal(ends_on))]
     cutoff: Option<Date>,
     #[serde(default)]
-    #[validate(each(
-        date,
-        after_or_equal("starts_on"),
-        label = "visit date",
-        messages(
-            date = "Visit :position needs a calendar date.",
-            after_or_equal = "Visit :position must be on or after :date."
+    #[validate(
+        each(
+            bail,
+            date.message("Visit :position needs a calendar date."),
+            after_or_equal(starts_on).message("Visit :position must be on or after :date."),
         )
-    ))]
+        .label("visit date")
+    )]
     visits: Vec<Option<Date>>,
 }
 
@@ -96,10 +95,7 @@ struct Offer {
     #[serde(alias = "policy")]
     #[validate]
     limits: Limits,
-    #[validate(
-        before_or_equal("limits.deadline"),
-        messages(before_or_equal = "Meet :date (:other).")
-    )]
+    #[validate(before_or_equal(limits.deadline).message("Meet :date (:other)."))]
     ends_on: Date,
 }
 
@@ -108,7 +104,7 @@ struct Offer {
 struct DefaultDates {
     #[serde(default)]
     starts_on: Date,
-    #[validate(after_or_equal("starts_on"))]
+    #[validate(after_or_equal(starts_on))]
     ends_on: Date,
 }
 
@@ -188,15 +184,10 @@ async fn malformed_dates_use_date_messages_and_preserve_nullable_and_required_ch
             .await;
         response.assert_status(422);
         response.assert_nothing_reported();
-        let expected = if value == "2024-02-29T00:00:00Z" {
-            json!({"ends_on": [
-                "The departure date field must be a valid date.",
-                "The departure date field must be a date after or equal to arrival date."
-            ]})
-        } else {
+        assert_eq!(
+            response.json()["errors"],
             json!({"ends_on": ["The departure date field must be a valid date."]})
-        };
-        assert_eq!(response.json()["errors"], expected);
+        );
     }
     let response = app
         .post("/api/bookings")
@@ -318,10 +309,12 @@ async fn references_are_required_calendar_values_never_defaults_or_literal_dates
                 input["other"] = reference;
             }
             let rules = Rules::new()
-                .field("value", [comparison(rule, "other")])
+                .field(
+                    "value",
+                    [comparison(rule, "other").message("Compare with :date (:other).")],
+                )
                 .nullable("other")
-                .label("other", "other date")
-                .message("value", rule, "Compare with :date (:other).");
+                .label("other", "other date");
             assert_eq!(
                 errors(rules, input).await,
                 json!({"value": ["Compare with other date (other date)."]})
@@ -343,5 +336,71 @@ async fn references_are_required_calendar_values_never_defaults_or_literal_dates
         json!({
             "ends_on": ["The ends on field must be a date after or equal to starts on."]
         })
+    );
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct Trip {
+    #[validate(required, date, today_or_after, label = "departure date")]
+    departs_on: Date,
+}
+
+#[tokio::test]
+async fn today_rules_compare_with_todays_date_in_utc() {
+    use laravel::time::{Timestamp, ToSpan};
+
+    let app = Application::configure().replace_env(Env::default()).create();
+    app.travel_to("2026-11-19T23:30:00Z".parse::<Timestamp>().unwrap());
+    let check = |rule: Rule, value: &'static str| {
+        let app = app.clone();
+        async move {
+            app.scope(async || errors(Rules::new().field("day", [rule]), json!({ "day": value })).await)
+                .await
+        }
+    };
+
+    assert_eq!(check(Rule::after_today(), "2026-11-20").await, json!({}));
+    assert_eq!(
+        check(Rule::after_today(), "2026-11-19").await,
+        json!({ "day": ["The day field must be a date after today."] })
+    );
+    assert_eq!(check(Rule::today_or_after(), "2026-11-19").await, json!({}));
+    assert_eq!(
+        check(Rule::today_or_after(), "2026-11-18").await,
+        json!({ "day": ["The day field must be a date after or equal to today."] })
+    );
+    assert_eq!(check(Rule::before_today(), "2026-11-18").await, json!({}));
+    assert_eq!(
+        check(Rule::before_today(), "2026-11-19").await,
+        json!({ "day": ["The day field must be a date before today."] })
+    );
+    assert_eq!(check(Rule::today_or_before(), "2026-11-19").await, json!({}));
+    assert_eq!(
+        check(Rule::today_or_before(), "2026-11-20").await,
+        json!({ "day": ["The day field must be a date before or equal to today."] })
+    );
+
+    // A timestamp compares by its date in UTC, so 00:10 in Paris is still the 19th...
+    assert_eq!(
+        check(Rule::after_today(), "2026-11-20T00:10:00+01:00").await,
+        json!({ "day": ["The day field must be a date after today."] })
+    );
+    assert_eq!(
+        check(Rule::after_today(), "soon").await,
+        json!({ "day": ["The day field must be a valid date."] })
+    );
+
+    app.travel(1.hours());
+    assert_eq!(
+        check(Rule::after_today(), "2026-11-20").await,
+        json!({ "day": ["The day field must be a date after today."] })
+    );
+    let trip = app
+        .scope(async || errors(Trip::declared_rules(), json!({ "departs_on": "2026-11-19" })).await)
+        .await;
+    assert_eq!(
+        trip,
+        json!({ "departs_on": ["The departure date field must be a date after or equal to today."] })
     );
 }

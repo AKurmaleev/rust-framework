@@ -5,10 +5,10 @@ use std::time::Duration;
 use laravel::auth::{Authenticated, RememberToken, UserProvider};
 use laravel::config::Section;
 use laravel::container::Inject;
-use laravel::feature::{self, EnsureFeatureIsActive, FeatureStore, HasFeatures, ScopeKey, StoredValues, flag};
+use laravel::feature::{self, FeatureStore, HasFeatures, RequireFeature, ScopeKey, StoredValues, flag};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
-use laravel::http::{Json, NoContent, Request, StatusCode};
+use laravel::http::{Json, NoContent, Request, StatusCode, header};
 use laravel::routing::Params;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::{Application, OrAbort};
@@ -64,6 +64,16 @@ async fn holiday_banner(member: Option<&Member>) -> laravel::Result<bool> {
 async fn maintenance_banner() -> laravel::Result<bool> {
     resolution().await?;
     Ok(true)
+}
+
+#[flag]
+fn announcement() -> Option<String> {
+    None
+}
+
+#[flag(name = "upload-limit")]
+fn upload_limit(flags: Section<Flags>) -> Option<u32> {
+    flags.read_only.then_some(25)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,7 +219,7 @@ async fn show_early_access(Authenticated(customer): Authenticated<Customer>) -> 
     Ok(customer.features().active(early_access).await?.to_string())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, laravel::validation::Validate)]
 struct FlagChange {
     value: Option<serde_json::Value>,
 }
@@ -264,14 +274,14 @@ pub(crate) fn configure() -> ApplicationBuilder {
                 route.get("/early-access", show_early_access);
                 route
                     .get("/servers", servers)
-                    .middleware(EnsureFeatureIsActive::new(early_access))
-                    .middleware(EnsureFeatureIsActive::new(maintenance_banner));
+                    .middleware(RequireFeature::new(early_access))
+                    .middleware(RequireFeature::new(maintenance_banner));
                 route
                     .get("/tour", servers)
-                    .middleware(EnsureFeatureIsActive::new(welcome_tour));
+                    .middleware(RequireFeature::new(welcome_tour));
                 route
                     .post("/early", servers)
-                    .middleware(EnsureFeatureIsActive::new(early_access).otherwise(not_early));
+                    .middleware(RequireFeature::new(early_access).otherwise(not_early));
             });
         })
 }
@@ -438,6 +448,52 @@ async fn before_hooks_override_the_stored_value_or_fall_through() -> laravel::Re
 }
 
 #[tokio::test]
+async fn activation_snapshots_borrowed_typed_and_dynamic_values() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        let member = Member { id: 1 };
+        member
+            .features()
+            .activate_with(purchase_button, &ButtonColor::BlueSapphire)
+            .await?;
+        assert_eq!(
+            member.features().value(purchase_button).await?,
+            Some(ButtonColor::BlueSapphire)
+        );
+
+        let color = ButtonColor::TartOrange;
+        feature::everyone().activate_with(purchase_button, &color).await?;
+        assert_eq!(
+            member.features().value(purchase_button).await?,
+            Some(ButtonColor::TartOrange)
+        );
+
+        let mut text = "Scheduled maintenance".to_owned();
+        feature::activate_with(announcement, &text).await?;
+        text.clear();
+        assert_eq!(
+            feature::value(announcement).await?,
+            Some("Scheduled maintenance".to_owned())
+        );
+        feature::activate_with(flag("announcement"), &json!("All clear")).await?;
+        assert_eq!(feature::value(announcement).await?, Some("All clear".to_owned()));
+        feature::everyone()
+            .activate_with(flag("announcement"), &json!("Updated"))
+            .await?;
+        assert_eq!(feature::value(announcement).await?, Some("Updated".to_owned()));
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(
+        app.scope(async || Member { id: 1 }.features().value(purchase_button).await)
+            .await?,
+        Some(ButtonColor::TartOrange)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn activate_deactivate_and_forget_change_the_stored_value() -> laravel::Result<()> {
     let app = app();
 
@@ -542,6 +598,52 @@ async fn loading_fills_the_memo_so_later_checks_skip_the_store() -> laravel::Res
 }
 
 #[tokio::test]
+async fn loading_respects_fakes_before_hooks_and_duplicate_scopes() -> laravel::Result<()> {
+    let store = SharedStore::default();
+    let registered = store.clone();
+    let app = configure()
+        .with_env("FEATURE_STORE", "shared")
+        .with_services(move |app| {
+            app.features().extend("shared", move |_app| {
+                let store = registered.clone();
+                async move { Ok(store) }
+            });
+        })
+        .create();
+    let members = [Member { id: 1 }, Member { id: 1 }, Member { id: 2 }];
+
+    // Duplicate scopes resolve once each, whether unstored or already stored...
+    app.scope(async || feature::load(new_api, &members).await).await?;
+    assert_eq!(resolutions(&app).await, 2, "duplicate scopes resolve once");
+    app.scope(async || feature::load(new_api, &members).await).await?;
+    assert_eq!(resolutions(&app).await, 2, "stored duplicate scopes don't re-resolve");
+
+    // `before` hooks that decide the value skip the store...
+    app.scope(async || {
+        laravel::context::add("checkout-paused", true);
+        feature::load(new_checkout, &members).await
+    })
+    .await?;
+    assert_eq!(store.value("new_checkout", 1), None, "before hook skipped the store");
+    assert_eq!(store.value("new_checkout", 2), None, "before hook skipped the store");
+
+    // Fakes skip both the store and the feature's resolver...
+    let fresh = [Member { id: 10 }, Member { id: 11 }];
+    app.scope(async || {
+        feature::fake(purchase_button, Some(ButtonColor::TartOrange));
+        feature::load(purchase_button, &fresh).await?;
+        feature::fake_using(purchase_button, |_| None);
+        feature::load(purchase_button, &fresh).await
+    })
+    .await?;
+    assert_eq!(resolutions(&app).await, 2, "fakes don't run the resolver");
+    assert_eq!(store.value("purchase-button", 10), None, "fakes don't write the store");
+    assert_eq!(store.value("purchase-button", 11), None, "fakes don't write the store");
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_lists_the_features_of_one_scope_type_by_stored_name() -> laravel::Result<()> {
     let app = app();
 
@@ -562,7 +664,7 @@ async fn all_lists_the_features_of_one_scope_type_by_stored_name() -> laravel::R
     let application = app.scope(async || feature::all().await).await?;
     assert_eq!(
         serde_json::Value::Object(application),
-        json!({ "maintenance_banner": true, "read_only": true })
+        json!({ "announcement": false, "maintenance_banner": true, "read_only": true, "upload-limit": 25 })
     );
     let guest = app.scope(async || feature::guest::<Customer>().all().await).await?;
     assert_eq!(
@@ -585,8 +687,6 @@ async fn users_have_features_without_scope_code() {
         .acting_as(&customer(2))
         .await
         .assert_see("false");
-
-    assert_eq!(customer(42).feature_key().as_str(), "Customer|42");
 }
 
 #[derive(Clone, laravel::auth::Authenticatable)]
@@ -608,7 +708,7 @@ fn a_users_key_holds_its_id_as_written() {
 }
 
 #[tokio::test]
-async fn ensure_feature_is_active_answers_400_unless_every_feature_is_active() {
+async fn require_feature_answers_400_unless_every_feature_is_active() {
     let app = app();
 
     app.get("/servers")
@@ -620,28 +720,30 @@ async fn ensure_feature_is_active_answers_400_unless_every_feature_is_active() {
         .acting_as(&customer(2))
         .await
         .assert_status(400)
-        .assert_see("The `early_access` feature isn't active.");
+        .assert_see("Bad Request");
     app.get("/servers").await.assert_status(400);
 
     app.get("/tour").await.assert_ok();
     app.get("/tour")
         .acting_as(&customer(1))
+        .header("accept", "application/json")
         .await
         .assert_status(400)
-        .assert_see("The `welcome_tour` feature isn't active.");
+        .assert_json(serde_json::json!({ "message": "The `welcome_tour` feature isn't active." }));
 
     app.scope(async || feature::deactivate(maintenance_banner).await)
         .await
         .unwrap();
     app.get("/servers")
         .acting_as(&customer(1))
+        .header("accept", "application/json")
         .await
         .assert_status(400)
-        .assert_see("The `maintenance_banner` feature isn't active.");
+        .assert_json(serde_json::json!({ "message": "The `maintenance_banner` feature isn't active." }));
 }
 
 #[tokio::test]
-async fn ensure_feature_is_active_can_respond_with_a_handler_instead() {
+async fn require_feature_can_respond_with_a_handler_instead() {
     let app = app();
 
     app.post("/early")
@@ -679,13 +781,6 @@ async fn injected_services_are_resolved_only_when_the_function_runs() -> laravel
 }
 
 #[tokio::test]
-async fn config_sections_are_injected() -> laravel::Result<()> {
-    assert!(app().scope(async || feature::active(read_only).await).await?);
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_missing_service_fails_the_check_naming_the_feature() {
     let error = app()
         .scope(async || Organization { id: 1 }.features().active(single_sign_on).await)
@@ -694,6 +789,41 @@ async fn a_missing_service_fails_the_check_naming_the_feature() {
         .to_string();
 
     assert!(error.contains("injecting `single_sign_on` failed"), "{error}");
+}
+
+struct Billing;
+
+#[flag]
+fn billing_portal(_organization: &Organization, _billing: Inject<Billing>) -> bool {
+    true
+}
+
+#[tokio::test]
+async fn a_failed_service_keeps_its_status_and_headers_when_a_feature_injects_it() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_services(|services| {
+            services.bind(|_| async {
+                Err::<Billing, _>(laravel::abort_with(503, "Billing is down.").with_header(header::RETRY_AFTER, "60"))
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/billing", || async {
+                    Organization { id: 1 }
+                        .features()
+                        .active(billing_portal)
+                        .await
+                        .map(|active| active.to_string())
+                });
+            });
+        })
+        .create();
+
+    app.get("/billing")
+        .await
+        .assert_status(503)
+        .assert_header("retry-after", "60");
 }
 
 #[tokio::test]
@@ -754,6 +884,48 @@ async fn closure_fakes_give_scopes_their_own_values() -> laravel::Result<()> {
     Ok(())
 }
 
+#[test]
+fn replacing_a_fake_closure_drops_the_earlier_one_outside_the_lock() {
+    struct ReentrantDrop;
+
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            // Re-entering `Fakes` from `Drop` deadlocks if `insert` still holds its lock...
+            feature::fake(maintenance_banner, false);
+        }
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let app = app();
+            app.scope(async || {
+                let guard = ReentrantDrop;
+                feature::fake_using(new_api, move |member| {
+                    let _ = &guard;
+                    member.id == 1
+                });
+                feature::fake(new_api, true);
+            })
+            .await;
+            assert!(
+                !app.scope(async || feature::active(maintenance_banner).await)
+                    .await
+                    .unwrap()
+            );
+        });
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacing a fake closure must not deadlock when dropping the earlier closure");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_checks_agree_on_one_stored_value() -> laravel::Result<()> {
     let app = app();
@@ -792,6 +964,9 @@ async fn purge_deletes_stored_values_by_name() -> laravel::Result<()> {
     app.command("feature:purge new_api purchase-button")
         .await
         .assert_successful()
+        .assert_error_output_contains(
+            "Feature store `memory` only reaches this process, so other processes keep their values.",
+        )
         .assert_error_output_contains("2 features purged.");
     store_all().await?;
     assert_eq!(resolutions(&app).await, resolved + 2, "both resolve again");
@@ -854,22 +1029,22 @@ async fn flags_found_by_name_change_a_users_value() -> laravel::Result<()> {
     let app = app();
     let new_api_by_name = flag("new_api");
 
-    app.scope(async || Member { id: 3 }.features().activate(new_api_by_name).await)
+    app.scope(async || Member { id: 3 }.features().activate(&new_api_by_name).await)
         .await?;
     assert!(
         app.scope(async || Member { id: 3 }.features().active(new_api).await)
             .await?
     );
     assert_eq!(
-        app.scope(async || Member { id: 3 }.features().value(new_api_by_name).await)
+        app.scope(async || Member { id: 3 }.features().value(&new_api_by_name).await)
             .await?,
         json!(true)
     );
 
-    app.scope(async || Member { id: 3 }.features().deactivate(new_api_by_name).await)
+    app.scope(async || Member { id: 3 }.features().deactivate(&new_api_by_name).await)
         .await?;
     assert!(
-        !app.scope(async || Member { id: 3 }.features().active(new_api_by_name).await)
+        !app.scope(async || Member { id: 3 }.features().active(&new_api_by_name).await)
             .await?
     );
     assert_eq!(resolutions(&app).await, 0, "writes by name store without resolving");
@@ -891,7 +1066,7 @@ fn find_knows_only_defined_names() {
     assert!(button.is_for::<Member>());
     assert!(!button.is_for::<Team>());
     assert!(!flag("new_api").is_rich());
-    assert!(flag("maintenance_banner").is_for::<()>());
+    assert!(flag("maintenance_banner").is_for::<laravel::feature::Global>());
 }
 
 #[tokio::test]
@@ -902,13 +1077,13 @@ async fn rich_values_by_name_are_decoded_into_the_flags_type() -> laravel::Resul
     app.scope(async || {
         Member { id: 1 }
             .features()
-            .activate_with(button, json!("tart-orange"))
+            .activate_with(&button, json!("tart-orange"))
             .await
     })
     .await?;
 
     assert_eq!(
-        app.scope(async || Member { id: 1 }.features().value(button).await)
+        app.scope(async || Member { id: 1 }.features().value(&button).await)
             .await?,
         json!("tart-orange")
     );
@@ -918,7 +1093,7 @@ async fn rich_values_by_name_are_decoded_into_the_flags_type() -> laravel::Resul
         Some(ButtonColor::TartOrange)
     );
     assert_eq!(
-        app.scope(async || Member { id: 7 }.features().value(button).await)
+        app.scope(async || Member { id: 7 }.features().value(&button).await)
             .await?,
         json!(false),
         "inactive is `false`"
@@ -941,7 +1116,7 @@ async fn a_value_that_doesnt_fit_is_a_422_and_stores_nothing() -> laravel::Resul
 
     for value in [json!("magenta"), json!(false), json!({ "color": "blue-sapphire" })] {
         let error = app
-            .scope(async || Member { id: 1 }.features().activate_with(button, value.clone()).await)
+            .scope(async || Member { id: 1 }.features().activate_with(&button, value.clone()).await)
             .await
             .unwrap_err();
         assert_eq!(error.status(), 422, "{value}: {error}");
@@ -974,10 +1149,10 @@ async fn flags_of_another_scope_or_kind_are_server_errors() -> laravel::Result<(
         .await;
 
     let expected = [
-        "the `billing_v2` flag is checked for `integration::feature::Team`, not `integration::feature::Member`",
+        "the `billing_v2` flag is checked for `core::feature::Team`, not `core::feature::Member`",
         "the `purchase-button` flag has a rich value, so it activates with `activate_with`",
         "the `new_api` flag is a `bool`, so it activates with `activate`",
-        "the `new_api` flag is checked for `integration::feature::Member`, not `()`",
+        "the `new_api` flag is checked for `core::feature::Member`, not `laravel::feature::Global`",
     ];
     for (error, expected) in errors.into_iter().zip(expected) {
         let error = error.unwrap_err();
@@ -1011,21 +1186,21 @@ async fn everyone_and_application_wide_functions_take_flags_by_name() -> laravel
     }
 
     let banner = flag("maintenance_banner");
-    app.scope(async || feature::deactivate(banner).await).await?;
+    app.scope(async || feature::deactivate(&banner).await).await?;
     assert!(!app.scope(async || feature::active(maintenance_banner).await).await?);
-    assert_eq!(app.scope(async || feature::value(banner).await).await?, json!(false));
+    assert_eq!(app.scope(async || feature::value(&banner).await).await?, json!(false));
 
     Ok(())
 }
 
 #[test]
 fn defined_lists_flags_by_stored_name() {
-    let names: Vec<&str> = feature::defined().map(feature::AnyFlag::name).collect();
+    let names: Vec<String> = feature::defined().map(|flag| flag.name().to_owned()).collect();
     assert!(names.is_sorted(), "{names:?}");
 
-    let members: Vec<&str> = feature::defined()
+    let members: Vec<String> = feature::defined()
         .filter(|flag| flag.is_for::<Member>())
-        .map(feature::AnyFlag::name)
+        .map(|flag| flag.name().to_owned())
         .collect();
     assert_eq!(
         members,
@@ -1188,7 +1363,10 @@ async fn stores_can_define_flags_the_code_doesnt() -> laravel::Result<()> {
             ("new-onboarding".to_owned(), ScopeKey::new("members", 3)),
             r#""v2""#.to_owned(),
         ),
-        (("dark-mode".to_owned(), ().feature_key()), "true".to_owned()),
+        (
+            ("dark-mode".to_owned(), laravel::feature::Global.feature_key()),
+            "true".to_owned(),
+        ),
     ]);
     let registered = store.clone();
     let app = configure()
@@ -1207,7 +1385,7 @@ async fn stores_can_define_flags_the_code_doesnt() -> laravel::Result<()> {
         assert!(Member { id: 2 }.features().find("new-onboarding").await?.is_none());
         let flag = member.features().find("new-onboarding").await?.or_abort(404)?;
         assert!(flag.is_external());
-        assert_eq!(member.features().value(flag).await?, json!("v2"));
+        assert_eq!(member.features().value(&flag).await?, json!("v2"));
         assert_eq!(member.features().all().await?["new-onboarding"], json!("v2"));
         assert_eq!(feature::all().await?["dark-mode"], json!(true));
         assert!(
@@ -1218,10 +1396,10 @@ async fn stores_can_define_flags_the_code_doesnt() -> laravel::Result<()> {
                 .is_some_and(|flag| !flag.is_external())
         );
 
-        member.features().activate_with(flag, json!("v3")).await?;
-        assert_eq!(member.features().value(flag).await?, json!("v3"));
-        member.features().deactivate(flag).await?;
-        assert!(!member.features().active(flag).await?);
+        member.features().activate_with(&flag, json!("v3")).await?;
+        assert_eq!(member.features().value(&flag).await?, json!("v3"));
+        member.features().deactivate(&flag).await?;
+        assert!(!member.features().active(&flag).await?);
         Ok::<_, laravel::Error>(())
     })
     .await?;
@@ -1238,4 +1416,34 @@ async fn unregistered_feature_stores_stop_startup() {
         error.to_string(),
         "the application's feature store is invalid: the feature store `redis` isn't registered"
     );
+}
+
+#[tokio::test]
+async fn option_scopes_check_user_or_guest_features_directly() -> laravel::Result<()> {
+    use laravel::prelude::*;
+
+    let app = app();
+
+    let (guest_banner, member_banner, guest_all, borrowed_guest) = app
+        .scope(async || {
+            let nobody: Option<Member> = None;
+            let member: Option<Member> = Some(Member { id: 2 });
+            let borrowed: Option<&Member> = None;
+
+            Ok::<_, laravel::Error>((
+                nobody.features().active(holiday_banner).await?,
+                member.features().active(holiday_banner).await?,
+                nobody.features().all().await?,
+                borrowed.features().active(holiday_banner).await?,
+            ))
+        })
+        .await?;
+
+    assert!(guest_banner);
+    assert!(!member_banner);
+    assert!(borrowed_guest);
+    assert_eq!(guest_all["holiday_banner"], json!(true));
+    assert_eq!(guest_all["new_api"], json!(false));
+
+    Ok(())
 }

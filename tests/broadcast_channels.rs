@@ -86,12 +86,29 @@ async fn plain_private_decisions_support_named_functions_and_extractors() {
         },
     );
     channels.private("named.invalid", || async { true });
+    channels.private(
+        "orders.{order}",
+        |Params(order): Params<u64>, access: Section<Access>| async move { Ok(order == access.room) },
+    );
+    channels.private("accounts.{account}.rooms.{room}", authorize_room);
+    channels.private("requests.{order}", |request: Request| async move {
+        let order: u64 = request.route_as("order")?;
+        Ok(order == 7 && request.route("order") == Some("7"))
+    });
     let app = application(channels);
 
-    for channel in ["allowed", "single.19", "named.19", "multiple.19"] {
+    for channel in [
+        "allowed",
+        "single.19",
+        "named.19",
+        "multiple.19",
+        "orders.73",
+        "accounts.19.rooms.73",
+        "requests.7",
+    ] {
         let wire = format!("private-{channel}");
         app.post("/broadcasting/auth")
-            .json(json!({"socket_id": "3.97", "channel_name": wire, "proof": "trusted"}))
+            .json(json!({"socket_id": "3.97", "channel_name": wire, "proof": "trusted", "connection": "secondary"}))
             .await
             .assert_ok()
             .assert_exact_json(json!({"auth": signature("key", "secret", &format!("3.97:{wire}"))}));
@@ -104,6 +121,10 @@ async fn plain_private_decisions_support_named_functions_and_extractors() {
         ("single.invalid", 403),
         ("named.invalid", 403),
         ("multiple.invalid", 403),
+        ("orders.19", 403),
+        ("accounts.73.rooms.19", 403),
+        ("accounts.20.rooms.73", 403),
+        ("requests.8", 403),
     ] {
         app.post("/broadcasting/auth")
             .json(json!({"socket_id": "3.97", "channel_name": format!("private-{channel}"), "proof": "trusted"}))
@@ -162,39 +183,6 @@ async fn plain_presence_decisions_sign_members_and_deny_without_falling_through(
     }
 }
 
-#[tokio::test]
-async fn private_callbacks_extract_scalar_tuple_and_injected_config_and_sign_the_full_wire_name() {
-    let mut channels = Channels::default();
-    channels.private(
-        "orders.{order}",
-        |Params(order): Params<u64>, account: Inject<Account>, access: Section<Access>| async move {
-            Ok(order == access.room && account.id == 19)
-        },
-    );
-    channels.private("accounts.{account}.rooms.{room}", authorize_room);
-    let app = application(channels);
-
-    for channel in ["private-orders.73", "private-accounts.19.rooms.73"] {
-        app.post("/broadcasting/auth")
-            .json(json!({"socket_id": "812.305", "channel_name": channel, "connection": "secondary"}))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({
-                "auth": signature("key", "secret", &format!("812.305:{channel}"))
-            }));
-    }
-    for channel in [
-        "private-orders.19",
-        "private-accounts.73.rooms.19",
-        "private-accounts.20.rooms.73",
-    ] {
-        app.post("/broadcasting/auth")
-            .json(json!({"socket_id": "812.305", "channel_name": channel, "account_id": 19}))
-            .await
-            .assert_forbidden();
-    }
-}
-
 #[derive(Deserialize)]
 struct Room {
     account: u64,
@@ -225,8 +213,9 @@ async fn authorize_presence(Params(room): Params<Room>, request: Request) -> lar
     if room.account != identity.account || room.room != 73 || request.session()?.get::<u64>("account") != Some(19) {
         return Ok(None);
     }
-    assert_eq!(request.input("user_id"), Some(&json!("forged-admin")));
-    assert_eq!(request.input("extra"), Some(&json!({"nested": [9, 2]})));
+    let body: serde_json::Map<String, serde_json::Value> = request.parse()?;
+    assert_eq!(body["user_id"], json!("forged-admin"));
+    assert_eq!(body["extra"], json!({"nested": [9, 2]}));
     request.session()?.put("authorized_room", room.room);
 
     Ok(Some(Member::new(
@@ -470,21 +459,6 @@ async fn convenience_route_keeps_web_sessions_and_csrf_protection() {
     app.get("/broadcasting/auth").await.assert_method_not_allowed();
 }
 
-#[tokio::test]
-async fn callbacks_read_the_channel_parameters_from_the_request() {
-    let mut channels = Channels::default();
-    channels.private("orders.{order}", |request: Request| async move {
-        let order: u64 = request.route_as("order")?;
-        Ok(order == 7 && request.route("order") == Some("7"))
-    });
-    let app = application(channels);
-
-    app.post("/broadcasting/auth")
-        .json(json!({"socket_id": "3.97", "channel_name": "private-orders.7"}))
-        .await
-        .assert_ok();
-}
-
 #[cfg(feature = "database-sqlite")]
 mod models {
     use laravel::broadcast::{self, Channels};
@@ -493,20 +467,17 @@ mod models {
     use laravel::event::Event;
     use laravel::model::{BelongsTo, create, model};
     use laravel::testing::MakesHttpRequests;
-    use serde::Serialize;
     use serde_json::json;
 
     use super::{configure, signature};
 
     #[model(route_key = "slug")]
-    #[derive(Clone, Debug, Serialize)]
     pub struct Team {
         pub id: i64,
         pub slug: String,
     }
 
     #[model]
-    #[derive(Clone, Debug, Serialize)]
     pub struct Order {
         pub id: i64,
         pub team_id: i64,
@@ -621,4 +592,185 @@ mod models {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn convenience_channels_scope_nested_models_without_calling_the_callback() -> laravel::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = configure()
+            .with_config(|config, _| {
+                let mut connection = ConnectionConfig::new("sqlite::memory:");
+                connection.max_connections = 1;
+                config.database.default = "app".into();
+                config.database.add_connection("app", connection);
+            })
+            .with_routing({
+                let calls = Arc::clone(&calls);
+                move |routing, _| {
+                    routing.channels(move |channels| {
+                        channels.private("teams.{team}.orders.{order}", move |_team: Team, _order: Order| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(true)
+                            }
+                        });
+                    });
+                }
+            })
+            .create();
+
+        app.scope(async || {
+            db::default_connection()?
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("slug");
+                })
+                .await?;
+            db::default_connection()?
+                .schema()
+                .create("orders", |table| {
+                    table.id();
+                    table.big_integer("team_id");
+                    table.big_integer("total");
+                })
+                .await?;
+            let laravel = create!(Team { id: 7, slug: "laravel" }).await?;
+            let other = create!(Team { id: 8, slug: "other" }).await?;
+            create!(Order {
+                id: 42,
+                team: &laravel,
+                total: 10
+            })
+            .await?;
+            create!(Order {
+                id: 43,
+                team: &other,
+                total: 10
+            })
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        app.post("/broadcasting/auth")
+            .json(json!({"socket_id": "3.97", "channel_name": "private-teams.laravel.orders.42"}))
+            .await
+            .assert_ok();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Order 43 belongs to `other`, so scoped binding must reject it before the callback runs...
+        app.post("/broadcasting/auth")
+            .json(json!({"socket_id": "3.97", "channel_name": "private-teams.laravel.orders.43"}))
+            .await
+            .assert_forbidden();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn channels_with_authenticated_user_deny_guests_with_403_even_with_a_login_page() {
+    use laravel::auth::{Authenticatable, Authenticated, RememberToken, UserProvider};
+    use laravel::hash::PasswordHash;
+
+    #[derive(Clone, Authenticatable)]
+    struct Member {
+        id: u64,
+        password: Option<PasswordHash>,
+        remember_token: Option<RememberToken>,
+    }
+
+    struct Members;
+
+    impl UserProvider for Members {
+        type User = Member;
+
+        async fn find(&self, id: &u64) -> laravel::Result<Option<Member>> {
+            Ok(Some(Member {
+                id: *id,
+                password: None,
+                remember_token: None,
+            }))
+        }
+
+        async fn find_for_login(&self, _: &str) -> laravel::Result<Option<Member>> {
+            Ok(None)
+        }
+
+        async fn update_password(&self, _: &Member, _: &PasswordHash) -> laravel::Result<()> {
+            Ok(())
+        }
+
+        async fn update_remember_token(&self, _: &Member, _: &str) -> laravel::Result<()> {
+            Ok(())
+        }
+    }
+
+    let app = configure()
+        .with_services(|app| {
+            app.instance(Members);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<Members>();
+        })
+        .with_routing(|routing, _| {
+            routing.channels(|channel| {
+                channel.private(
+                    "orders.{order}",
+                    async |user: Authenticated<Member>, Params(order): Params<u64>| user.id == order,
+                );
+                channel.presence(
+                    "rooms.{room}",
+                    async |user: Authenticated<Member>, Params(room): Params<u64>| {
+                        if room == 7 {
+                            Ok(Some(laravel::broadcast::Member::new(
+                                user.id.to_string(),
+                                json!({ "id": user.id }),
+                            )?))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                );
+            });
+        })
+        .create();
+
+    let member = Member {
+        id: 42,
+        password: None,
+        remember_token: None,
+    };
+
+    // Form-encoded guest request (as Echo sends) gets 403, not a 302 redirect to /login...
+    app.post("/broadcasting/auth")
+        .form([("socket_id", "3.97"), ("channel_name", "private-orders.42")])
+        .await
+        .assert_forbidden();
+    app.post("/broadcasting/auth")
+        .json(json!({"socket_id": "3.97", "channel_name": "presence-rooms.7"}))
+        .await
+        .assert_forbidden();
+
+    // Authenticated member succeeds on their own channel and is denied on another...
+    app.post("/broadcasting/auth")
+        .acting_as(&member)
+        .form([("socket_id", "3.97"), ("channel_name", "private-orders.42")])
+        .await
+        .assert_ok();
+    app.post("/broadcasting/auth")
+        .acting_as(&member)
+        .form([("socket_id", "3.97"), ("channel_name", "private-orders.99")])
+        .await
+        .assert_forbidden();
+    app.post("/broadcasting/auth")
+        .acting_as(&member)
+        .form([("socket_id", "3.97"), ("channel_name", "presence-rooms.7")])
+        .await
+        .assert_ok();
 }

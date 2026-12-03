@@ -1,12 +1,15 @@
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
-use super::middleware::Backend;
+use jiff::Timestamp;
+
 use super::{Identity, SessionStore, Write};
+use crate::config::session::{Driver, Session as SessionConfig};
 use crate::container::Registrar;
-use crate::db::template::is_identifier_path;
+use crate::db::identifier::is_identifier_path;
 use crate::db::{self, Builder, DatabaseManager, Value, col, values};
 use crate::error::Result;
+use crate::foundation::ServiceProvider;
 
 struct DatabaseStore {
     database: Arc<DatabaseManager>,
@@ -14,27 +17,31 @@ struct DatabaseStore {
     table: String,
 }
 
-pub(super) fn register(app: &mut Registrar) -> Result<()> {
-    let config = &app.config().session;
-    let (connection, table) = (config.connection.clone(), config.table.clone());
-    if !is_identifier_path(&table) {
-        return Err(crate::abort_with(
-            500,
-            format!("the session table `{table}` must be letters, digits and underscores, optionally schema-qualified"),
-        ));
-    }
+/// Adds the `database` session driver, the way a package adds a driver of its own.
+pub(crate) struct DatabaseSessionServiceProvider;
 
-    app.singleton(move |app| {
-        let (connection, table) = (connection.clone(), table.clone());
-        async move {
-            let database = app.resolve::<DatabaseManager>().await?;
-            Ok(Backend::Store(Arc::new(DatabaseStore {
-                database,
-                connection,
-                table,
-            })))
-        }
-    });
+impl ServiceProvider for DatabaseSessionServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        app.sessions().extend("database", |app| async move {
+            let config = &app.config().session;
+
+            Ok(DatabaseStore {
+                database: app.resolve::<DatabaseManager>().await?,
+                connection: config.connection.clone(),
+                table: config.table.clone(),
+            })
+        });
+    }
+}
+
+/// Check the table's name when the application starts, since the store writes it into its queries.
+pub(crate) fn validate(config: &SessionConfig) -> Result<()> {
+    if matches!(config.driver, Driver::Database) && !is_identifier_path(&config.table) {
+        return Err(crate::error::fail(format!(
+            "the session table `{}` must be letters, digits and underscores, optionally schema-qualified",
+            config.table
+        )));
+    }
 
     Ok(())
 }
@@ -79,7 +86,7 @@ impl SessionStore for DatabaseStore {
             ip_address: identity.ip_address().map(|ip| ip.to_string()),
             user_agent: identity.user_agent(),
             payload: payload,
-            last_activity: now(),
+            last_activity: crate::clock::system_timestamp(),
         };
 
         // Only update a session that was read, so a request in flight during a logout can't store it again...
@@ -119,16 +126,11 @@ impl SessionStore for DatabaseStore {
     }
 }
 
-fn now() -> i64 {
-    let elapsed = crate::clock::system_now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-
-    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-}
-
-fn idle_since(lifetime: Duration) -> i64 {
-    now().saturating_sub(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX))
+/// The last activity before which a session has expired.
+fn idle_since(lifetime: Duration) -> Timestamp {
+    crate::clock::system_timestamp()
+        .checked_sub(lifetime)
+        .unwrap_or(Timestamp::MIN)
 }
 
 /// Bind a user's ID as the column type it most likely has: integers for a `BIGINT`, UUIDs for a PostgreSQL `UUID`,

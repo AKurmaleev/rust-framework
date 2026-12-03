@@ -116,9 +116,11 @@ fn configure(routes: impl FnOnce(&mut Router) + 'static) -> ApplicationBuilder {
 
 #[tokio::test]
 async fn every_action_gets_its_conventional_route() {
+    use http::handlers::blog_posts as r#type;
     let app = configure(|route| {
         resource!(photos);
         resource!(http::handlers::blog_posts);
+        resource!(r#type::{show});
         route.post("/publish", photos::publish);
     })
     .create();
@@ -136,6 +138,7 @@ async fn every_action_gets_its_conventional_route() {
         app.request(method.clone(), uri).await.assert_ok().assert_see(expected);
     }
     app.post("/photos/7/publish").await.assert_not_found();
+    app.get("/type/3").await.assert_ok().assert_see("blog_posts.show 3");
     app.get("/blog-posts/3")
         .await
         .assert_ok()
@@ -307,8 +310,14 @@ async fn parameters_can_be_renamed_by_the_modules_spelling() {
     })
     .create();
 
-    let uris: Vec<&str> = app.routes().iter().map(|route| route.uri.as_str()).collect();
-    assert_eq!(uris, ["/blog-posts/{post}"]);
+    app.get("/blog-posts/3").await.assert_see("blog_posts.show 3");
+    app.scope(async || {
+        assert_eq!(
+            laravel::url::route(http::handlers::blog_posts::show, [("post", "3")]).unwrap(),
+            "http://localhost/blog-posts/3"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -323,8 +332,17 @@ async fn parameters_of_underscored_names_can_be_renamed_by_either_spelling() {
     })
     .create();
 
-    let uris: Vec<&str> = app.routes().iter().map(|route| route.uri.as_str()).collect();
-    assert_eq!(uris, ["/blog_posts/{post}", "/draft_posts/{draft}"]);
+    app.scope(async || {
+        assert_eq!(
+            laravel::url::route(http::handlers::blog_posts::show, [("post", "3")]).unwrap(),
+            "http://localhost/blog_posts/3"
+        );
+        assert_eq!(
+            laravel::url::route(photos::show, [("draft", "4")]).unwrap(),
+            "http://localhost/draft_posts/4"
+        );
+    })
+    .await;
 }
 
 #[test]

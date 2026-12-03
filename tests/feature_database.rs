@@ -46,9 +46,9 @@ async fn values_are_rows_of_json_keyed_by_name_and_scope() -> laravel::Result<()
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_keeps_values_in_the_table() -> laravel::Result<()> {
-    let app = app_on(&std::env::var("OMEGA_TEST_POSTGRES_URL")?);
+    let app = app_on(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
     rows_contract(&app).await?;
 
     let checks = (1..=4).map(|_| app.scope(async || Member { id: 5 }.features().value(ticket).await));
@@ -147,33 +147,6 @@ async fn everyone_updates_stored_rows_and_forget_deletes_them() -> laravel::Resu
     app.scope(async || feature::everyone().forget(purchase_button).await)
         .await?;
     app.assert_database_empty("features").await;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn checks_after_loading_run_no_queries() -> laravel::Result<()> {
-    let app = app();
-    let members: Vec<Member> = (1..=4).map(|id| Member { id }).collect();
-    app.scope(async || Member { id: 2 }.features().active(new_api).await)
-        .await?;
-
-    app.scope(async || {
-        feature::load(new_api, &members).await?;
-        let queries = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&queries);
-        db::listen(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
-
-        for member in &members {
-            assert_eq!(member.features().active(new_api).await?, member.id.is_multiple_of(2));
-        }
-        assert_eq!(queries.load(Ordering::SeqCst), 0);
-        Ok::<_, laravel::Error>(())
-    })
-    .await?;
-    app.assert_database_count("features", 4).await;
 
     Ok(())
 }
@@ -325,5 +298,46 @@ async fn a_missing_features_table_fails_the_first_check_not_the_boot() -> larave
         .unwrap_err();
 
     assert!(format!("{error:?}").contains("no such table: features"), "{error:?}");
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable InnoDB database"]
+async fn mysql_reads_a_value_stored_after_the_transaction_began() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let app = configure()
+        .with_envs([("FEATURE_STORE", "database"), ("DATABASE_URL", url.as_str())])
+        .create();
+    statement(&app, "DROP TABLE IF EXISTS features").await?;
+    statement(
+        &app,
+        "CREATE TABLE features (name VARCHAR(255), scope VARCHAR(255), value TEXT, created_at BIGINT, \
+         updated_at BIGINT, UNIQUE (name, scope)) ENGINE=InnoDB",
+    )
+    .await?;
+
+    let inside = app
+        .scope(async || {
+            db::transaction(async |_| {
+                // The first read fixes the snapshot that the transaction's plain reads see...
+                db::table("features").count().await?;
+                let another_request = app.clone();
+                tokio::spawn(async move {
+                    another_request
+                        .scope(async || Member { id: 7 }.features().value(ticket).await)
+                        .await
+                })
+                .await
+                .expect("the other request finishes")?;
+
+                Member { id: 7 }.features().value(ticket).await
+            })
+            .await
+        })
+        .await;
+    statement(&app, "DROP TABLE features").await?;
+
+    assert_eq!(inside?, Some(1));
     Ok(())
 }

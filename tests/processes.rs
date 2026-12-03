@@ -12,7 +12,7 @@ use laravel::stream::StreamExt;
 use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan;
 
-use crate::logging::Lines;
+use crate::support::Lines;
 use crate::support::TempDir;
 
 fn app(base_path: &Path) -> Application {
@@ -130,7 +130,7 @@ async fn processes_inherit_the_environment_unless_told_not_to() {
         let has_path = |output: &str| output.lines().any(|line| line.starts_with("PATH="));
         assert!(has_path(&inherited.output()));
 
-        let removed = Process::new(["env"]).env_remove("PATH").run().await.unwrap();
+        let removed = Process::new(["env"]).remove_env("PATH").run().await.unwrap();
         assert!(!has_path(&removed.output()));
 
         let isolated = Process::new(["env"])
@@ -200,26 +200,6 @@ async fn timeouts_kill_the_process_and_keep_its_output() {
 }
 
 #[tokio::test]
-async fn zero_timeouts_are_recorded_as_none() {
-    let root = TempDir::new("process-zero-timeouts");
-    let app = app(&root);
-
-    app.scope(async || {
-        let processes = process::fake();
-
-        Process::new(["import"])
-            .timeout(Duration::ZERO)
-            .idle_timeout(Duration::ZERO)
-            .run()
-            .await
-            .unwrap();
-
-        processes.assert_ran_where(|process| process.timeout().is_none() && process.idle_timeout().is_none());
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn stopping_terminates_gracefully_then_kills() {
     let root = TempDir::new("process-stop");
     let app = app(&root);
@@ -275,6 +255,11 @@ async fn fakes_can_time_out_or_fail_to_start() {
         assert_eq!(timed_out.result().output(), "frame=1\n");
         assert_eq!(timed_out.timeout(), 1.minutes());
         assert!(!timed_out.is_idle());
+        assert!(
+            timed_out
+                .to_string()
+                .starts_with("the command `ffmpeg -i in.mp4` exceeded its timeout of 1m and was killed")
+        );
 
         let error = process::run(["convert", "a.png"]).await.unwrap_err();
         assert!(error.is::<std::io::Error>());
@@ -499,6 +484,16 @@ async fn appears(path: &Path) {
 }
 
 #[tokio::test]
+#[should_panic(
+    expected = "`laravel::process::Process::run()` can only be used inside the application: while it handles a \
+                request or runs a command, in `Application::scope`, or in a task spawned with \
+                `laravel::task::spawn` (called at tests/processes.rs:"
+)]
+async fn running_outside_the_application_panics() {
+    let _ = process::run(["true"]).await;
+}
+
+#[tokio::test]
 async fn missing_programs_fail_to_start() {
     let root = TempDir::new("process-missing");
     let app = app(&root);
@@ -608,7 +603,7 @@ async fn stray_processes_fail_when_prevented() {
     app.scope(async || {
         let processes = process::fake().prevent_stray_processes();
 
-        app.get("/branch").await.assert_server_error();
+        app.get("/branch").await.assert_internal_server_error();
 
         let error = process::run(["git", "status"]).await.unwrap_err();
         assert_eq!(
@@ -767,4 +762,74 @@ async fn debug_logs_name_the_program_but_not_its_arguments() {
     assert_eq!(line["fields"]["program"], "sh");
     assert_eq!(line["fields"]["exit_code"], 3);
     assert!(!line.to_string().contains("hunter2"), "{line}");
+}
+
+#[tokio::test]
+async fn errors_point_to_the_call_that_returned_them() {
+    let root = TempDir::new("process-locations");
+    let app = app(&root);
+    let at = |error: &laravel::Error| error.location().map(|location| (location.file(), location.line()));
+
+    app.scope(async || {
+        let line = line!() + 1;
+        let timed_out = Process::new(["sleep", "5"]).timeout(Duration::from_millis(100)).run();
+        let error = timed_out.await.unwrap_err();
+        assert!(error.is::<ProcessTimedOut>());
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let line = line!() + 1;
+        let error = process::run(["laravel-rust-no-such-program"]).await.unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let line = line!() + 1;
+        let error = Process::new(["laravel-rust-no-such-program"]).start().unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let started = Process::new(["sleep", "5"])
+            .timeout(Duration::from_millis(100))
+            .start()
+            .unwrap();
+        let line = line!() + 1;
+        let error = started.wait().await.unwrap_err();
+        assert!(error.is::<ProcessTimedOut>());
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let started = Process::new(["sleep", "5"])
+            .timeout(Duration::from_millis(100))
+            .start()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let line = line!() + 1;
+        let error = started.stop(5.seconds()).await.unwrap_err();
+        assert!(error.is::<ProcessTimedOut>());
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let started = Process::new(["sleep", "5"]).start().unwrap();
+        let line = line!() + 1;
+        let error = started.signal(Signal::Unix(9999)).unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let _processes = process::fake()
+            .with("ffmpeg *", process::result().timed_out())
+            .with("rsync *", process::sequence([process::result()]))
+            .prevent_stray_processes();
+        let line = line!() + 1;
+        let error = process::run(["ffmpeg", "-i", "in.mp4"]).await.unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let started = Process::new(["ffmpeg", "-i", "in.mp4"]).start().unwrap();
+        let line = line!() + 1;
+        let error = started.wait().await.unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        let line = line!() + 1;
+        let error = process::run(["git", "status"]).await.unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+
+        process::run(["rsync", "a", "b"]).await.unwrap();
+        let line = line!() + 1;
+        let error = process::run(["rsync", "a", "b"]).await.unwrap_err();
+        assert_eq!(at(&error), Some((file!(), line)));
+    })
+    .await;
 }

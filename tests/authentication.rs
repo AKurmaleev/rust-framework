@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 
 use laravel::OrAbort;
 use laravel::auth::{
-    self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, EnsureEmailIsVerified,
-    MustVerifyEmail, Passwords, RedirectIfAuthenticated, RememberToken, RequestGuard, ResetPasswordEmail, UserProvider,
+    self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, Passwords,
+    RedirectIfAuthenticated, RememberToken, RequestGuard, RequireVerifiedEmail, ResetPasswordEmail, UserProvider,
     VerificationEmail,
 };
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::cache::{CacheManager, MemoryStore};
+use laravel::container::Inject;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{self, Password, PasswordHash};
@@ -25,6 +26,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use self::login_page::show_login;
+use crate::support::failure;
 
 #[derive(Clone, Debug, Authenticatable, MustVerifyEmail)]
 struct User {
@@ -128,7 +130,7 @@ impl ValidatesRequest for Login {
 struct UpdatePassword {
     #[validate(required, current_password)]
     current_password: Password,
-    #[validate(required, min_length = 8)]
+    #[validate(required, min_length(8))]
     password: Password,
 }
 
@@ -156,7 +158,7 @@ struct ResetPassword {
     token: String,
     #[validate(required, email)]
     email: String,
-    #[validate(required, min_length = 8)]
+    #[validate(required, min_length(8))]
     password: Password,
 }
 
@@ -188,7 +190,19 @@ async fn send_reset_link_while_mail_is_down(
 /// Shows the token and the email from a reset link, as a reset form would fill them in.
 #[auth::page(reset_password)]
 async fn show_reset_password(Params(token): Params<String>, request: Request) -> String {
-    format!("{token} {}", request.query("email").unwrap_or_default())
+    #[laravel::query]
+    struct Email {
+        #[default]
+        email: String,
+    }
+    format!(
+        "{token} {}",
+        request
+            .query::<Email>()
+            .await
+            .map(|query| query.email)
+            .unwrap_or_default()
+    )
 }
 
 async fn reset_password(passwords: Passwords<User>, Valid(form): Valid<ResetPassword>) -> laravel::Result<Redirect> {
@@ -271,6 +285,10 @@ async fn me(user: Authenticated<User>) -> String {
 }
 
 /// Asks for the user three ways, which share one lookup.
+async fn logged_in(request: Request) -> laravel::Result<String> {
+    Ok(request.authenticated().await?.to_string())
+}
+
 async fn whoami(
     auth: Auth<User>,
     Authenticated(user): Authenticated<User>,
@@ -300,6 +318,14 @@ async fn api_logout(auth: Auth<User>) -> laravel::Result<NoContent> {
     Ok(NoContent)
 }
 
+/// Logs the route's user in without a password, as a social login does.
+async fn log_in_by_email(auth: Auth<User>, users: Inject<Users>, request: Request) -> laravel::Result<Redirect> {
+    let user = users.get(request.route("email").or_abort(404)?);
+    auth.login(&user).await?;
+
+    Ok(Redirect::to("/dashboard"))
+}
+
 async fn logout(auth: Auth<User>) -> laravel::Result<Redirect> {
     auth.logout().await?;
 
@@ -320,7 +346,7 @@ impl ValidatesRequest for RenameTeam {
         Ok(user.is_some_and(|user| user.email == "taylor@example.com"))
     }
 
-    async fn rules(request: &Request, rules: Rules) -> laravel::Result<Rules> {
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
         let slug = request.route("team").unwrap_or_default().to_owned();
 
         Ok(rules.field("name", [Rule::not_one_of([slug])]))
@@ -452,13 +478,14 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                 route
                     .get("/settings", settings)
                     .middleware(Authenticate)
-                    .middleware(EnsureEmailIsVerified);
+                    .middleware(RequireVerifiedEmail);
                 route.middleware(Authenticate).group(|route| {
                     route.get("/verify-email", verification_notice);
                     route.post("/verify-email", resend_verification);
                 });
                 route.get("/verify-email/{id}/{hash}", verify_email);
                 route.get("/whoami", whoami);
+                route.get("/logged-in", logged_in);
                 route.post("/logout-and-ask", logout_and_ask);
                 route
                     .middleware(AskForTheUser)
@@ -467,6 +494,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                         route.get("/keyed", me);
                     });
                 route.post("/logout", logout);
+                route.post("/sessions/{email}", log_in_by_email);
                 route.post("/password", update_password).middleware(Authenticate);
                 route.post("/password/default", reset_to_a_default_password);
                 route.put("/teams/{team}", rename_team);
@@ -486,7 +514,14 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                 route.middleware(Authenticate::via::<EmailTokens>()).group(|route| {
                     route.get("/me", me);
                     route.post("/logout", api_logout);
+                    route.get("/logged-in", logged_in);
                 });
+            });
+            routing.routes(|route| {
+                route
+                    .get("/status", me)
+                    .middleware(Authenticate::via::<EmailTokens>())
+                    .middleware(RequireVerifiedEmail);
             });
         })
 }
@@ -505,6 +540,43 @@ async fn log_in(app: &Application, password: &str, remember: bool) -> TestRespon
     app.post("/login")
         .form(json!({ "email": "taylor@example.com", "password": password, "remember": remember }))
         .await
+}
+
+#[tokio::test]
+async fn responses_assert_who_the_session_logged_in() {
+    let (app, users) = with_taylor().await;
+    users.add("abigail@example.com", None);
+    let taylor = users.get("taylor@example.com");
+    let abigail = users.get("abigail@example.com");
+
+    let logged_in = app.post("/sessions/taylor@example.com").await;
+    logged_in.assert_authenticated().assert_authenticated_as(&taylor);
+    let someone_else = failure(|| {
+        logged_in.assert_authenticated_as(&abigail);
+    });
+    let not_a_guest = failure(|| {
+        logged_in.assert_guest();
+    });
+
+    let logged_out = app.post("/logout").with_cookies_from(&logged_in).await;
+    logged_out.assert_guest();
+    let no_one = failure(|| {
+        logged_out.assert_authenticated();
+    });
+
+    app.get("/login").await.assert_guest();
+    // Acting as a user doesn't log them in to the session...
+    app.get("/billing").acting_as(&taylor).await.assert_ok().assert_guest();
+
+    assert!(
+        someone_else.contains("expected the user with ID 2 to be logged in, but the user with ID 1 is"),
+        "{someone_else}"
+    );
+    assert!(not_a_guest.contains("but the user with ID 1 is"), "{not_a_guest}");
+    assert!(
+        no_one.contains("expected a user to be logged in, but the session has none"),
+        "{no_one}"
+    );
 }
 
 #[tokio::test]
@@ -569,30 +641,6 @@ async fn guests_log_in_and_arrive_at_the_page_they_wanted() {
         .header("accept", "application/json")
         .await
         .assert_unauthorized();
-}
-
-#[tokio::test]
-async fn handlers_that_need_a_user_send_guests_to_log_in() {
-    let (app, _) = with_taylor().await;
-
-    let guest = app.get("/billing?plan=pro").await;
-    guest.assert_redirect_to("http://localhost/login");
-    app.get("/billing")
-        .header("accept", "application/json")
-        .await
-        .assert_unauthorized();
-
-    let response = app
-        .post("/login")
-        .with_cookies_from(&guest)
-        .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
-        .await;
-    response.assert_redirect_to("http://localhost/billing?plan=pro");
-    app.get("/billing")
-        .with_cookies_from(&response)
-        .await
-        .assert_ok()
-        .assert_see("Billing for taylor@example.com");
 }
 
 #[tokio::test]
@@ -835,6 +883,17 @@ async fn guests_that_a_request_guard_or_a_password_change_rejects_are_sent_to_lo
 }
 
 #[tokio::test]
+async fn guests_and_unverified_users_on_a_route_without_a_session_are_redirected() {
+    let (app, _) = with_taylor().await;
+
+    app.get("/status").await.assert_redirect_to("http://localhost/login");
+    app.get("/status")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_redirect_to("http://localhost/verify-email");
+}
+
+#[tokio::test]
 async fn the_current_password_must_match_to_change_it() {
     let (app, users) = with_taylor().await;
     let response = log_in(&app, "secret-password", false).await;
@@ -862,36 +921,36 @@ async fn form_types_authorize_the_request_and_add_rules_from_it() {
     users.add("jess@example.com", None);
     let rename = |name: &str| json!({ "name": name });
 
-    app.put("/teams/omega")
+    app.put("/teams/laravel")
         .json(rename(""))
         .await
         .assert_forbidden()
         .assert_json_path("message", "This action is unauthorized.");
-    app.put("/teams/omega")
+    app.put("/teams/laravel")
         .acting_as(&users.get("jess@example.com"))
-        .json(rename("Omega Labs"))
+        .json(rename("Laravel Labs"))
         .await
         .assert_forbidden();
 
     let taylor = users.get("taylor@example.com");
-    app.put("/teams/omega")
+    app.put("/teams/laravel")
         .acting_as(&taylor)
-        .json(rename("omega"))
+        .json(rename("laravel"))
         .await
         .assert_status(422)
         .assert_invalid_messages(&[("name", "The selected name is invalid.")]);
-    app.put("/teams/omega")
+    app.put("/teams/laravel")
         .acting_as(&taylor)
         .json(rename(""))
         .await
         .assert_status(422)
         .assert_invalid_messages(&[("name", "The name field is required.")]);
-    app.put("/teams/omega")
+    app.put("/teams/laravel")
         .acting_as(&taylor)
-        .json(rename("Omega Labs"))
+        .json(rename("Laravel Labs"))
         .await
         .assert_ok()
-        .assert_see("omega is now Omega Labs");
+        .assert_see("laravel is now Laravel Labs");
 }
 
 #[tokio::test]
@@ -1014,7 +1073,7 @@ async fn extractors_built_on_authenticated_send_guests_to_log_in_and_check_owner
 
 #[tokio::test]
 async fn request_guards_authenticate_routes_without_a_session() {
-    let (app, _) = with_taylor().await;
+    let (app, users) = with_taylor().await;
 
     app.get("/api/me")
         .header("authorization", "Bearer taylor@example.com")
@@ -1026,6 +1085,28 @@ async fn request_guards_authenticate_routes_without_a_session() {
         .await
         .assert_unauthorized();
     app.get("/api/me").await.assert_unauthorized();
+    app.get("/api/me")
+        .acting_as(&users.get("taylor@example.com"))
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+}
+
+#[tokio::test]
+async fn the_request_says_whether_a_user_is_logged_in() {
+    let (app, users) = with_taylor().await;
+
+    app.get("/logged-in").await.assert_ok().assert_see("false");
+    app.get("/logged-in")
+        .acting_as(&users.get("taylor@example.com"))
+        .await
+        .assert_ok()
+        .assert_see("true");
+    app.get("/api/logged-in")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("true");
 }
 
 #[tokio::test]
@@ -1040,24 +1121,13 @@ async fn request_guards_replace_a_guest_found_earlier_in_the_request() {
 }
 
 #[tokio::test]
-async fn request_guards_let_tests_act_as_a_user() {
-    let (app, users) = with_taylor().await;
-
-    app.get("/api/me")
-        .acting_as(&users.get("taylor@example.com"))
-        .await
-        .assert_ok()
-        .assert_see("Hello, taylor@example.com");
-}
-
-#[tokio::test]
 async fn session_methods_fail_for_users_from_a_request_guard() {
     let (app, _) = with_taylor().await;
 
     app.post("/api/logout")
         .header("authorization", "Bearer taylor@example.com")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("needs a session guard");
 }
 
@@ -1114,12 +1184,14 @@ async fn reset_link(app: &Application, email: &str) -> Option<(String, String)> 
         .assert_redirect()
         .assert_session_missing("errors");
 
-    let link = link_in(mail.queued::<ResetPasswordEmail>().first()?.text()?, "/reset-password/");
+    let queued = mail.queued::<ResetPasswordEmail>().into_iter().next()?;
+    let link = link_in(queued.text()?, "/reset-password/");
     let path = link
         .strip_prefix("http://localhost")
         .expect("the link is the application's");
     let page = app.get(path).await.text();
     let (token, email) = page.split_once(' ').expect("the page shows a token and an email");
+    assert_eq!(queued.mailable().token, token);
 
     Some((token.to_owned(), email.to_owned()))
 }
@@ -1323,7 +1395,7 @@ async fn reset_emails_need_a_reset_page() {
         .header("accept", "application/json")
         .form(json!({ "email": "nobody@example.com" }))
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json_path(
             "message",
             "reset links need a page to open: mark the reset page's handler `#[laravel::auth::page(reset_password)]`",
@@ -1523,7 +1595,7 @@ async fn guests_who_open_a_verification_link_log_in_and_come_back_to_it() {
         .with_cookies_from(&guest)
         .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
         .await;
-    response.assert_redirect_to(&format!("http://localhost{link}"));
+    response.assert_redirect_to(format!("http://localhost{link}"));
 
     app.get(&link)
         .with_cookies_from(&response)
@@ -1611,7 +1683,7 @@ impl UserProvider for Members {
 }
 
 #[tokio::test]
-async fn users_whose_type_doesnt_verify_emails_pass_ensure_email_is_verified() {
+async fn users_whose_type_doesnt_verify_emails_pass_require_verified_email() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_services(|app| {
@@ -1627,7 +1699,7 @@ async fn users_whose_type_doesnt_verify_emails_pass_ensure_email_is_verified() {
                         format!("Settings for {}", member.id)
                     })
                     .middleware(Authenticate)
-                    .middleware(EnsureEmailIsVerified);
+                    .middleware(RequireVerifiedEmail);
             });
         })
         .create();
@@ -1728,4 +1800,32 @@ async fn verification_pages_and_the_derive_need_each_other_to_serve_requests() {
         ),
         "{problems}"
     );
+}
+
+#[tokio::test]
+async fn broadcast_channel_with_authenticated_user_denies_guests_with_403_even_with_a_login_page() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_config(|config, _| {
+            config.broadcasting.default = "reverb".into();
+            config.broadcasting.add_connection(
+                "reverb",
+                laravel::config::broadcasting::Reverb::new("app", "key", "secret"),
+            );
+        })
+        .with_routing(|routing, _| {
+            routing.channels(|channel| {
+                channel.private(
+                    "orders.{order}",
+                    async |user: Authenticated<User>, Params(order): Params<u64>| user.id == order,
+                );
+            });
+        })
+        .create();
+
+    // Form-encoded guest request (as Echo sends) gets 403, not a 302 redirect to /login...
+    app.post("/broadcasting/auth")
+        .form([("socket_id", "3.97"), ("channel_name", "private-orders.42")])
+        .await
+        .assert_forbidden();
 }

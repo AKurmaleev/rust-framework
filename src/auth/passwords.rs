@@ -1,3 +1,4 @@
+use crate::session::SessionInternals as _;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Authenticatable, Provider, Registry};
 use crate::cache::{CacheManager, Repository};
-use crate::crypt::Encrypter;
+use crate::crypt::{Encrypter, hmac};
 use crate::error::{Error, Result};
 use crate::hash::{self, Password};
 use crate::mail::{self, Address, Mailable, Message};
@@ -24,7 +25,7 @@ use crate::view::{data, view};
 /// How long a reset link works.
 const LIFETIME: Duration = Duration::from_secs(60 * 60);
 
-/// How long after sending a link another request for one does nothing.
+/// How long after a link is sent that another request for a link does nothing.
 const RESEND_WINDOW: Duration = Duration::from_secs(60);
 
 /// The number of random bytes in a token.
@@ -33,10 +34,10 @@ const TOKEN_BYTES: usize = 32;
 /// The message a failed [`Passwords::reset`] gives the `email` field.
 const INVALID: &str = "This password reset token is invalid.";
 
-/// Password resets for users of type `U`: sending reset links, and resetting passwords with the
-/// tokens in them.
+/// Password resets for users of type `U`. It sends reset links and resets passwords with the
+/// tokens in those links.
 ///
-/// Take it as a handler argument, on routes in the `web` group. It uses the
+/// Take `Passwords` as a handler argument on routes in the `web` group. It uses the
 /// [`UserProvider`](super::UserProvider) of the session guard for `U`, which
 /// [`with_auth`](crate::foundation::ApplicationBuilder::with_auth) registers:
 ///
@@ -58,20 +59,28 @@ const INVALID: &str = "This password reset token is invalid.";
 /// use laravel::auth::Passwords;
 /// use laravel::prelude::*;
 ///
-/// async fn send_reset_link(passwords: Passwords<User>, request: Request) -> laravel::Result<Redirect> {
-///     passwords.send_reset_link(&request.string("email").unwrap_or_default()).await?;
+/// #[laravel::input]
+/// #[validate(anyone)]
+/// struct ForgotPassword {
+///     #[validate(required)]
+///     email: String,
+/// }
+///
+/// async fn send_reset_link(passwords: Passwords<User>, Valid(form): Valid<ForgotPassword>) -> laravel::Result<Redirect> {
+///     passwords.send_reset_link(&form.email).await?;
 ///
 ///     Ok(Redirect::back().with("status", "If that email has an account, we've sent it a reset link."))
 /// }
 /// ```
 ///
-/// The cache's default store keeps the tokens, as keyed hashes. A link works for 60 minutes and
-/// only once, and a new link replaces the old one. Every server must share the store, so tokens
-/// can't use the `memory` store behind a load balancer, or the `discard` store at all. Clearing
-/// the cache deletes every outstanding token. The hashes are keyed with `APP_KEY`, so tokens made
-/// before you rotate the key keep working while the old key is in `APP_PREVIOUS_KEYS`. The
-/// reset page's path holds the token, so the request log records a token that works until it's
-/// used or expires.
+/// The cache's default store keeps the tokens as keyed hashes. A link works once, for up to 60
+/// minutes, and a new link replaces the old one. Every server must share the store, so the
+/// `memory` store doesn't work behind a load balancer, and the `discard` store doesn't work at
+/// all. Clearing the cache deletes every outstanding token.
+///
+/// The hashes are keyed with `APP_KEY`. Tokens created before you rotate the key keep working
+/// while the old key is in `APP_PREVIOUS_KEYS`. The reset page's path holds the token, so the
+/// request log records a token that works until it's used or expires.
 pub struct Passwords<U: Authenticatable> {
     provider: Arc<dyn Provider<U>>,
     cache: Repository,
@@ -118,63 +127,64 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Passwords<U> {
 }
 
 impl<U: Authenticatable> Passwords<U> {
-    /// Email a reset link to the user who logs in as `email`, if there is one.
+    /// Emails a reset link to the user who logs in as `email`, if that user exists.
     ///
-    /// The link opens the handler marked [`#[laravel::auth::page(reset_password)]`](macro@super::page),
-    /// with the token as the route's `{token}` parameter and `email` in the query string. It
-    /// queues a [`ResetPasswordEmail`] to `mail::to(&user)`, so `&U` must convert into an
-    /// [`Address`]. The queue keeps the email encrypted, and the response doesn't wait for the
-    /// mail provider.
+    /// The link opens the handler marked
+    /// [`#[laravel::auth::page(reset_password)]`](macro@super::page), with the token as the
+    /// route's `{token}` parameter and `email` in the query string. `send_reset_link` queues a
+    /// [`ResetPasswordEmail`] to `mail::to(&user)`, so `&U` must convert into an [`Address`]. The
+    /// queue keeps the email encrypted, and the response doesn't wait for the mail provider.
     ///
     /// It does nothing when the provider's [`find_for_login`](super::UserProvider::find_for_login)
-    /// doesn't find the user, or when it sent the user a link in the last 60 seconds. It returns
-    /// the same result either way, so the response doesn't reveal who has an account. A new link
-    /// replaces the user's previous one, so only the newest link works.
+    /// doesn't find the user, or when the user was sent a link in the last 60 seconds. It returns
+    /// the same result in every case, so the response doesn't reveal who has an account. A new
+    /// link replaces the user's previous link, so only the newest link works.
     ///
-    /// To build the link or the email yourself, use [`send_reset_link_with`](Self::send_reset_link_with).
+    /// To build the link or the email yourself, use
+    /// [`send_reset_link_with`](Self::send_reset_link_with).
     ///
     /// # Errors
     ///
-    /// Fails when no handler is marked `#[laravel::auth::page(reset_password)]`, when the provider or the
-    /// cache fails, or when rendering or queueing the email fails. If the email fails, this method
-    /// deletes the token, so the user can ask for a link again right away.
+    /// Fails when no handler is marked `#[laravel::auth::page(reset_password)]`, when the provider
+    /// or the cache fails, or when rendering or queueing the email fails. If the email fails, this
+    /// method deletes the token, so the user can ask for a new link right away.
     pub async fn send_reset_link(&self, email: &str) -> Result<()>
     where
         for<'a> &'a U: Into<Address>,
     {
         let page = self.reset_page.ok_or_else(|| {
-            crate::abort_with(
-                500,
-                "reset links need a page to open: mark the reset page's handler `#[laravel::auth::page(reset_password)]`",
+            crate::error::fail(
+                "reset links need a page to open: mark the reset page's handler \
+                 `#[laravel::auth::page(reset_password)]`",
             )
         })?;
 
         self.send_reset_link_with(email, async |user, token| {
             let url = route_to(page, [("token", token.as_str()), ("email", email)])?;
 
-            mail::to(&user).queue(ResetPasswordEmail { url }).await
+            mail::to(&user).queue(ResetPasswordEmail { url, token }).await
         })
         .await
     }
 
-    /// Make a reset token for the user who logs in as `email`, and pass the user and the token to
-    /// `send`, which emails the user a link with the token and `email` in it. Use it instead of
-    /// [`send_reset_link`](Self::send_reset_link) to build the link yourself, or to send an email
-    /// of your own.
+    /// Creates a reset token for the user who logs in as `email`, and passes the user and the
+    /// token to `send`, which emails the user a link containing the token and `email`. Use it
+    /// instead of [`send_reset_link`](Self::send_reset_link) to build the link yourself or to send
+    /// an email of your own.
     ///
-    /// The token works only with this `email`, so put `email` in the link as it was given here.
-    /// A link stops working when the user's email changes. It sends nothing in the cases
-    /// [`send_reset_link`](Self::send_reset_link) describes.
+    /// The token works only with this `email`, so put `email` in the link exactly as it was given
+    /// here. A link stops working when the user's email changes. `send` isn't called in the cases
+    /// where [`send_reset_link`](Self::send_reset_link) sends nothing.
     ///
     /// The token is the secret that resets the password. Queue the email with
-    /// `mail::to(&user).queue(..)`, which keeps the email encrypted in the queue and keeps the
-    /// mail provider's time out of the response. Don't put the token in a job of your own,
-    /// because the queue stores other jobs' payloads unencrypted.
+    /// `mail::to(&user).queue(..)`, which keeps the email encrypted in the queue, so the response
+    /// doesn't wait for the mail provider. Don't put the token in a job of your own, because the
+    /// queue stores other jobs' payloads unencrypted.
     ///
     /// # Errors
     ///
     /// Fails when the provider or the cache fails, or with `send`'s error. If `send` fails, this
-    /// method deletes the token, so the user can ask for a link again right away.
+    /// method deletes the token, so the user can ask for a new link right away.
     pub async fn send_reset_link_with<F, Fut>(&self, email: &str, send: F) -> Result<()>
     where
         F: FnOnce(U, String) -> Fut + Send,
@@ -194,14 +204,17 @@ impl<U: Authenticatable> Passwords<U> {
 
         let token = token()?;
         let entry = Entry {
-            hash: super::sign(self.encrypter.key(), &signed_value(&token, email)),
+            hash: hmac::sign(self.encrypter.key(), [signed_value(&token, email)]),
             created: now,
         };
         self.cache.put(&key, entry, LIFETIME).await?;
 
         if let Err(error) = send(user, token).await {
             if let Err(forget) = self.cache.forget(&key).await {
-                tracing::warn!(error = %forget, "deleting the unsent password reset token failed");
+                crate::foundation::telemetry::logging(
+                    &forget,
+                    || tracing::warn!(error = %forget, "deleting the unsent password reset token failed"),
+                );
             }
             return Err(error);
         }
@@ -209,12 +222,12 @@ impl<U: Authenticatable> Passwords<U> {
         Ok(())
     }
 
-    /// The user who logs in as `email`, if `token` is their live reset token and was sent for
-    /// `email`. `None` when the provider doesn't find the user, or the token is wrong, used,
-    /// replaced, older than 60 minutes, or was sent for another email.
+    /// Returns the user who logs in as `email`, if `token` is their current reset token and was
+    /// sent for `email`. Returns `None` when the provider doesn't find the user, or when the token
+    /// is wrong, used, replaced, older than 60 minutes, or was sent for another email.
     ///
-    /// It doesn't use the token up. Use it to decide yourself what a failed reset does, such as
-    /// showing an expired link's page before the user types a new password.
+    /// `validate` doesn't use up the token. Use it when you want to decide what a failed reset
+    /// does yourself, such as showing an expired-link page before the user types a new password.
     ///
     /// # Errors
     ///
@@ -230,24 +243,26 @@ impl<U: Authenticatable> Passwords<U> {
         Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some(user))
     }
 
-    /// Reset the password of the user who logs in as `email`, if `token` is their live reset
-    /// token, as [`validate`](Self::validate) checks it, and return the user.
+    /// Resets the password of the user who logs in as `email`, if `token` is their current reset
+    /// token as [`validate`](Self::validate) checks it, and returns the user.
     ///
-    /// It hashes the password, deletes the token, so the link works once, and stores the hash with
-    /// the provider's [`update_password`](super::UserProvider::update_password). The new hash logs
-    /// out the user's sessions and remember cookies everywhere. With the `database` and `memory`
-    /// session drivers, the user's stored sessions are deleted too.
+    /// `reset` hashes the password and deletes the token, so the link works once. It then stores
+    /// the hash with the provider's [`update_password`](super::UserProvider::update_password). The
+    /// new hash logs the user out of every session and remember cookie. The `database` and
+    /// `memory` session drivers also delete the user's stored sessions.
     ///
-    /// It doesn't log the user in. To do that, pass the user it returns to
+    /// `reset` doesn't log the user in. To log them in, pass the returned user to
     /// [`Auth::login`](super::Auth::login).
     ///
     /// # Errors
     ///
-    /// When the token doesn't check out, fails like a failed validation, with "This password reset
-    /// token is invalid." on the `email` field, and leaves the token in place, so a wrong guess
-    /// doesn't cancel the user's link. A browser form goes back with the error and its
-    /// input, and a JSON client gets a `422`. Fails when the password can't be hashed, such as one
-    /// over [`MAX_PASSWORD_BYTES`](crate::hash::MAX_PASSWORD_BYTES), or the provider or the cache
+    /// When the token is invalid, fails with a validation error that puts "This password reset
+    /// token is invalid." on the `email` field. The token stays in place, so a wrong guess doesn't
+    /// cancel the user's link. A browser is redirected back to the form with the error and its
+    /// input, and a JSON client gets a `422`.
+    ///
+    /// Also fails when the password can't be hashed, such as a password over
+    /// [`MAX_PASSWORD_BYTES`](crate::hash::MAX_PASSWORD_BYTES), or when the provider or the cache
     /// fails. The token is deleted before the provider stores the hash, so if storing fails, the
     /// user needs a new link.
     pub async fn reset(&self, email: &str, token: &str, password: &Password) -> Result<U> {
@@ -278,7 +293,7 @@ impl<U: Authenticatable> Passwords<U> {
 }
 
 /// The email that [`Passwords::send_reset_link`] queues. It shows a button that opens `url`, and
-/// how long the link works.
+/// says how long the link works.
 ///
 /// Its view is `laravel::auth.reset-password`. To change it, copy the framework's
 /// `resources/views/auth/reset-password.html` to
@@ -288,10 +303,12 @@ impl<U: Authenticatable> Passwords<U> {
 pub struct ResetPasswordEmail {
     /// The link to the reset page, with the token and the email in it.
     pub url: String,
+    /// The single-use reset token embedded in [`url`](Self::url).
+    pub token: String,
 }
 
 impl Mailable for ResetPasswordEmail {
-    fn build(self) -> Result<Message> {
+    fn build(&self) -> Result<Message> {
         let minutes = LIFETIME.as_secs() / 60;
 
         Ok(Message::new()
@@ -300,8 +317,9 @@ impl Mailable for ResetPasswordEmail {
     }
 }
 
-/// What a token's HMAC covers: the token and the email it was sent for, so a link stops working
-/// once the user's email changes. Tokens are URL-safe Base64, so the newline can't be part of one.
+/// The value that a token's HMAC covers: the token and the email it was sent for, so that a link
+/// stops working once the user's email changes. Tokens are URL-safe Base64, so the newline
+/// separator can't appear in a token.
 fn signed_value(token: &str, email: &str) -> Vec<u8> {
     format!("{token}\n{email}").into_bytes()
 }

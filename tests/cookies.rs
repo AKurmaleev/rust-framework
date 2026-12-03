@@ -46,9 +46,11 @@ fn app() -> Application {
                         .with_cookie(("theme", "dark"))
                 });
                 route.get("/delete", || async {
+                    let name = String::from("theme");
+
                     Response::new("deleted")
                         .with_cookie(("theme", "dark"))
-                        .without_cookie("theme")
+                        .without_cookie(&name)
                         .without_cookie(Cookie::new("tour", "ignored").path("/admin").domain("other.com"))
                 });
                 route.get("/read", |request: Request| async move {
@@ -162,7 +164,7 @@ async fn redirects_json_and_error_responses_carry_their_cookies() {
 
 #[tokio::test]
 async fn invalid_cookie_attributes_fail_the_response() {
-    app().get("/api/invalid").await.assert_server_error();
+    app().get("/api/invalid").await.assert_internal_server_error();
 }
 
 #[test]
@@ -172,10 +174,7 @@ fn cookies_can_be_attached_without_an_application_context() {
         response.headers()[header::SET_COOKIE],
         "theme=dark; HttpOnly; SameSite=Lax; Path=/"
     );
-}
 
-#[test]
-fn lifetimes_count_from_the_system_clock_outside_an_application() {
     let response = Response::new("saved").with_cookie(Cookie::new("remember", "1").max_age(1.hour()));
 
     let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();

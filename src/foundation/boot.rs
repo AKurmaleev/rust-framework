@@ -1,3 +1,4 @@
+use crate::cache::CacheManagerInternals as _;
 use std::fmt;
 use std::sync::Weak;
 
@@ -6,10 +7,10 @@ use futures_util::future::{BoxFuture, Shared};
 
 use super::provider::Providers;
 use crate::cache::CacheManager;
-use crate::container::{Container, boot_error};
-use crate::context::{self, Context};
-use crate::error::Result;
-use crate::exceptions::panic;
+use crate::container::Container;
+use crate::context::{self, Context, Internals};
+use crate::error::{ErrorInternals as _, Result};
+use crate::errors::panic;
 
 pub type Booted = Box<dyn FnOnce(Container) -> BoxFuture<'static, Result<()>> + Send>;
 
@@ -22,9 +23,8 @@ pub struct Boot {
 
 impl Boot {
     pub(crate) fn new(app: Weak<context::App>, providers: Providers, booted: Vec<Booted>) -> Self {
-        let boot = panic::catch(boot(app, providers, booted).map(Ok)).map(|caught| {
-            caught.unwrap_or_else(|error| Err(error.for_boot("booting the application failed".to_owned())))
-        });
+        let boot = panic::catch(boot(app, providers, booted).map(Ok))
+            .map(|caught| caught.unwrap_or_else(|error| Err(error.for_boot("booting the application failed"))));
 
         Self {
             boot: boot.boxed().shared(),
@@ -39,7 +39,7 @@ impl Boot {
 async fn boot(app: Weak<context::App>, providers: Providers, booted: Vec<Booted>) -> Result<()> {
     let app = app
         .upgrade()
-        .ok_or_else(|| boot_error("the application was dropped before it booted"))?;
+        .ok_or_else(|| crate::error::fail("the application was dropped before it booted"))?;
     let container = app.services.container();
 
     Context::new(app, None)
@@ -53,14 +53,14 @@ async fn boot(app: Weak<context::App>, providers: Providers, booted: Vec<Booted>
             for booted in booted {
                 run_hook(|| booted(container.clone()))
                     .await
-                    .map_err(|error| error.for_boot("booting the application failed".to_owned()))?;
+                    .map_err(|error| error.for_boot("booting the application failed"))?;
             }
 
             container
                 .resolve::<CacheManager>()
                 .await
                 .and_then(|cache| cache.check_default_store())
-                .map_err(|error| error.for_boot("booting the application failed".to_owned()))
+                .map_err(|error| error.for_boot("booting the application failed"))
         })
         .await
 }

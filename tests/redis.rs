@@ -11,12 +11,10 @@ use laravel::redis::client::{self, aio::ConnectionLike};
 use laravel::redis::{self, Commands, Message, RedisManager, Subscription};
 use laravel::stream::StreamExt;
 use laravel::testing::MakesHttpRequests;
+use laravel::time::ToSpan;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
-/// The server for tests marked `#[ignore]`, such as `redis://127.0.0.1:6379`. They use databases 13 to 15.
-pub(crate) fn server() -> String {
-    std::env::var("OMEGA_TEST_REDIS_URL").expect("OMEGA_TEST_REDIS_URL points to a disposable Redis server")
-}
+pub(crate) use crate::support::redis::{key, server};
 
 fn manager(connections: impl IntoIterator<Item = (&'static str, ConnectionConfig)>) -> RedisManager {
     let mut config = Redis::default();
@@ -26,13 +24,6 @@ fn manager(connections: impl IntoIterator<Item = (&'static str, ConnectionConfig
     }
 
     RedisManager::new(&config)
-}
-
-pub(crate) fn key(name: &str) -> String {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-
-    format!("omega-test:{name}:{nanos}:{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 #[test]
@@ -125,21 +116,27 @@ async fn answer(socket: tokio::net::TcpStream, replica: bool) {
 }
 
 async fn read_command(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut parts = read_command_args(reader).await?;
+    let name = parts.drain(..1).next()?;
+    Some(name.to_uppercase())
+}
+
+async fn read_command_args(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Vec<String>> {
     let mut line = String::new();
     reader.read_line(&mut line).await.ok().filter(|&read| read > 0)?;
     let count: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;
 
-    let mut name = None;
+    let mut parts = Vec::with_capacity(count);
     for _ in 0..count {
         line.clear();
         reader.read_line(&mut line).await.ok()?;
         let length: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
         let mut argument = vec![0; length + 2];
         reader.read_exact(&mut argument).await.ok()?;
-        name.get_or_insert_with(|| String::from_utf8_lossy(&argument[..length]).to_uppercase());
+        parts.push(String::from_utf8_lossy(&argument[..length]).into_owned());
     }
 
-    name
+    Some(parts)
 }
 
 #[tokio::test]
@@ -182,6 +179,51 @@ async fn a_write_whose_socket_dropped_isnt_repeated() {
     let error = connection.set("name", "Taylor").await.unwrap_err();
 
     assert!(error.is_connection_dropped(), "{error:?}");
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_write_after_the_server_closed_an_idle_connection_runs_on_a_new_one() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&writes);
+    tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((socket, _)) = listener.accept().await {
+            let (closes_when_idle, received) = (std::mem::take(&mut first), Arc::clone(&received));
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.into_split();
+                let mut reader = tokio::io::BufReader::new(reader);
+                while let Some(command) = read_command(&mut reader).await {
+                    let reply: &[u8] = match command.as_str() {
+                        "INCRBY" => {
+                            received.fetch_add(1, Ordering::SeqCst);
+                            b":1\r\n"
+                        }
+                        "PING" => b"+PONG\r\n",
+                        _ => b"+OK\r\n",
+                    };
+                    writer.write_all(reply).await.unwrap();
+                    if closes_when_idle && command == "SET" {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let mut connection = manager([("default", ConnectionConfig::new(url))])
+        .default_connection()
+        .unwrap();
+    connection.set("name", "Taylor").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    let visits = connection.incr("visits", 1).await;
+
+    assert_eq!(visits.unwrap(), 1);
     assert_eq!(writes.load(Ordering::SeqCst), 1);
 }
 
@@ -296,6 +338,22 @@ async fn replacing_a_connection_applies_to_future_lookups_only() {
 }
 
 #[tokio::test]
+async fn removing_a_connection_unregisters_it_while_existing_handles_keep_working() {
+    let (url, _connections) = demoted_primary().await;
+    let manager = manager([("tenant", ConnectionConfig::new(url))]);
+    let mut before = manager.connection("tenant").unwrap();
+
+    manager.remove_connection("tenant");
+    manager.remove_connection("unknown");
+
+    assert_eq!(
+        manager.connection("tenant").unwrap_err().to_string(),
+        "Redis connection `tenant` isn't defined"
+    );
+    assert_eq!(before.incr("visits", 1).await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn dedicated_connections_and_subscriptions_need_a_single_server() {
     let manager = manager([("sharded", ConnectionConfig::cluster(["redis://127.0.0.1:1"]))]);
     let connection = manager.connection("sharded").unwrap();
@@ -316,7 +374,170 @@ async fn dedicated_connections_and_subscriptions_need_a_single_server() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn top_level_helpers_run_everyday_commands_on_the_default_connection() {
+    use std::collections::{HashMap, HashSet};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let recorded = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let log = Arc::clone(&recorded);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.into_split();
+                let mut reader = tokio::io::BufReader::new(reader);
+                while let Some(parts) = read_command_args(&mut reader).await {
+                    let name = parts[0].to_uppercase();
+                    if name != "CLIENT" && name != "HELLO" && name != "SELECT" {
+                        let mut entry = parts.clone();
+                        entry[0] = name.clone();
+                        log.lock().unwrap().push(entry);
+                    }
+                    let reply: &[u8] = match name.as_str() {
+                        "GET" | "HGET" => b"$6\r\nTaylor\r\n",
+                        "SET" | "SETEX" => b"+OK\r\n",
+                        "SETNX" | "EXISTS" | "EXPIRE" | "HSET" | "HDEL" | "LPUSH" | "SADD" | "SREM" | "SISMEMBER"
+                        | "ZADD" | "ZREM" => b":1\r\n",
+                        "DEL" | "RPUSH" | "LLEN" => b":2\r\n",
+                        "TTL" => b":299\r\n",
+                        "INCRBY" => b":5\r\n",
+                        "DECRBY" => b":4\r\n",
+                        "HGETALL" => b"*2\r\n$4\r\nname\r\n$6\r\nTaylor\r\n",
+                        "LPOP" => b"$1\r\na\r\n",
+                        "RPOP" => b"$1\r\nb\r\n",
+                        "LRANGE" => b"*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                        "SMEMBERS" => b"*2\r\n$4\r\nrust\r\n$7\r\nlaravel\r\n",
+                        "ZRANGE" => b"*2\r\n$5\r\nalice\r\n$3\r\nbob\r\n",
+                        "ZSCORE" => b"$4\r\n42.5\r\n",
+                        _ => b"+OK\r\n",
+                    };
+                    if writer.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.redis.add_connection("default", ConnectionConfig::new(url));
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/commands", || async {
+                    assert_eq!(redis::get("name").await?, Some("Taylor".to_owned()));
+                    redis::set("name", "Taylor").await?;
+                    redis::set_ex("token", "abc", 1.minute()).await?;
+                    redis::set_ex("short", "xyz", 250.milliseconds()).await?;
+                    assert!(redis::set_nx("lock", "1").await?);
+                    assert_eq!(redis::del(&["a", "b"]).await?, 2);
+                    assert!(redis::exists("name").await?);
+                    assert!(redis::expire("name", 5.minutes()).await?);
+                    assert_eq!(redis::ttl("name").await?, client::IntegerReplyOrNoOp::IntegerReply(299));
+                    assert_eq!(redis::incr("views", 2).await?, 5);
+                    assert_eq!(redis::decr("views", 1).await?, 4);
+
+                    assert_eq!(redis::hget("user:1", "name").await?, Some("Taylor".to_owned()));
+                    assert_eq!(redis::hset("user:1", "name", "Taylor").await?, 1);
+                    assert_eq!(redis::hdel("user:1", "name").await?, 1);
+                    assert_eq!(
+                        redis::hgetall("user:1").await?,
+                        HashMap::from([("name".to_owned(), "Taylor".to_owned())])
+                    );
+
+                    assert_eq!(redis::lpush("queue", "a").await?, 1);
+                    assert_eq!(redis::rpush("queue", "b").await?, 2);
+                    assert_eq!(redis::lpop("queue").await?, Some("a".to_owned()));
+                    assert_eq!(redis::rpop("queue").await?, Some("b".to_owned()));
+                    assert_eq!(redis::lrange("queue", 0, -1).await?, vec!["a", "b"]);
+                    assert_eq!(redis::llen("queue").await?, 2);
+
+                    assert_eq!(redis::sadd("tags", "rust").await?, 1);
+                    assert_eq!(redis::srem("tags", "rust").await?, 1);
+                    assert_eq!(
+                        redis::smembers("tags").await?,
+                        HashSet::from(["rust".to_owned(), "laravel".to_owned()])
+                    );
+                    assert!(redis::sismember("tags", "rust").await?);
+
+                    assert_eq!(redis::zadd("scores", "alice", 42).await?, 1);
+                    assert_eq!(redis::zrem("scores", "alice").await?, 1);
+                    assert_eq!(redis::zrange("scores", 0, -1).await?, vec!["alice", "bob"]);
+                    assert_eq!(redis::zscore("scores", "alice").await?, Some(42.5));
+
+                    Ok::<_, laravel::Error>("ok")
+                });
+            });
+        })
+        .create();
+
+    app.get("/commands").await.assert_ok().assert_see("ok");
+
+    let recorded = recorded.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            vec!["GET", "name"],
+            vec!["SET", "name", "Taylor"],
+            vec!["SETEX", "token", "60", "abc"],
+            vec!["SETEX", "short", "1", "xyz"],
+            vec!["SETNX", "lock", "1"],
+            vec!["DEL", "a", "b"],
+            vec!["EXISTS", "name"],
+            vec!["EXPIRE", "name", "300"],
+            vec!["TTL", "name"],
+            vec!["INCRBY", "views", "2"],
+            vec!["DECRBY", "views", "1"],
+            vec!["HGET", "user:1", "name"],
+            vec!["HSET", "user:1", "name", "Taylor"],
+            vec!["HDEL", "user:1", "name"],
+            vec!["HGETALL", "user:1"],
+            vec!["LPUSH", "queue", "a"],
+            vec!["RPUSH", "queue", "b"],
+            vec!["LPOP", "queue"],
+            vec!["RPOP", "queue"],
+            vec!["LRANGE", "queue", "0", "-1"],
+            vec!["LLEN", "queue"],
+            vec!["SADD", "tags", "rust"],
+            vec!["SREM", "tags", "rust"],
+            vec!["SMEMBERS", "tags"],
+            vec!["SISMEMBER", "tags", "rust"],
+            vec!["ZADD", "scores", "42", "alice"],
+            vec!["ZREM", "scores", "alice"],
+            vec!["ZRANGE", "scores", "0", "-1"],
+            vec!["ZSCORE", "scores", "alice"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn top_level_helpers_report_when_the_default_connection_is_missing() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.redis.connections.clear();
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/missing", || async {
+                    let message = redis::get("name").await.unwrap_err().to_string();
+                    Ok::<_, laravel::Error>(message)
+                });
+            });
+        })
+        .create();
+
+    app.get("/missing")
+        .await
+        .assert_ok()
+        .assert_see("Redis connection `default` isn't defined");
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn handlers_run_commands_on_the_default_and_named_connections() {
     let url = server();
     let app = Application::configure()
@@ -345,11 +566,8 @@ async fn handlers_run_commands_on_the_default_and_named_connections() {
         .create();
     let key = key("handlers");
 
-    app.post(&format!("/names/{key}"))
-        .await
-        .assert_ok()
-        .assert_see("stored");
-    app.get(&format!("/names/{key}"))
+    app.post(format!("/names/{key}")).await.assert_ok().assert_see("stored");
+    app.get(format!("/names/{key}"))
         .await
         .assert_ok()
         .assert_see(r#"Some("Taylor") None"#);
@@ -359,7 +577,7 @@ async fn handlers_run_commands_on_the_default_and_named_connections() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn a_lost_connection_repeats_safe_commands_but_not_others() {
     let manager = manager([("default", ConnectionConfig::new(server()).database(14))]);
     let mut connection = manager.default_connection().unwrap();
@@ -387,11 +605,17 @@ async fn a_lost_connection_repeats_safe_commands_but_not_others() {
     assert!(error.is_connection_dropped(), "{error:?}");
     assert_eq!(connection.incr(visits.as_str(), 1).await.unwrap(), 1);
 
+    lose_connection(&mut connection).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    assert_eq!(connection.incr(visits.as_str(), 1).await.unwrap(), 2);
+
     connection.del(&[name.as_str(), visits.as_str()]).await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn dedicated_connections_block_without_holding_up_the_shared_connection() {
     let manager = manager([("default", ConnectionConfig::new(server()).database(14))]);
     let mut connection = manager.default_connection().unwrap();
@@ -420,7 +644,7 @@ async fn next(messages: &mut Subscription) -> Message {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn subscriptions_receive_published_messages() {
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     struct OrderShipped {
@@ -502,7 +726,7 @@ impl Drop for Proxy {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn subscriptions_resubscribe_after_a_lost_connection() {
     let proxy = Proxy::start().await;
     let manager = manager([("default", ConnectionConfig::new(proxy.url.clone()))]);
@@ -557,7 +781,7 @@ async fn subscriptions_resubscribe_after_a_lost_connection() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn subscriptions_end_when_they_cant_reconnect_within_30_seconds() {
     let proxy = Proxy::start().await;
     let manager = manager([("default", ConnectionConfig::new(proxy.url.clone()))]);
@@ -591,7 +815,7 @@ async fn subscriptions_end_when_they_cant_reconnect_within_30_seconds() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn transactions_run_in_multi_and_pipelines_do_not() {
     let manager = manager([("default", ConnectionConfig::new(server()).database(14))]);
     let mut connection = manager.default_connection().unwrap();
@@ -627,7 +851,7 @@ async fn transactions_run_in_multi_and_pipelines_do_not() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn commands_and_scripts_without_methods_run_on_a_connection() {
     let manager = manager([("default", ConnectionConfig::new(server()).database(14))]);
     let mut connection = manager.default_connection().unwrap();
@@ -665,10 +889,10 @@ async fn commands_and_scripts_without_methods_run_on_a_connection() {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_CLUSTER_URL pointing to a node of a disposable Redis Cluster"]
+#[ignore = "requires LARAVEL_TEST_REDIS_CLUSTER_URL pointing to a node of a disposable Redis Cluster"]
 async fn cluster_connections_route_concurrent_commands_across_nodes() {
-    let node =
-        std::env::var("OMEGA_TEST_REDIS_CLUSTER_URL").expect("OMEGA_TEST_REDIS_CLUSTER_URL points to a cluster node");
+    let node = std::env::var("LARAVEL_TEST_REDIS_CLUSTER_URL")
+        .expect("LARAVEL_TEST_REDIS_CLUSTER_URL points to a cluster node");
     let manager = manager([("default", ConnectionConfig::cluster([node]))]);
     let connection = manager.default_connection().unwrap();
     let keys: Vec<String> = (0..20).map(|_| key("cluster")).collect();

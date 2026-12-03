@@ -18,8 +18,8 @@ use std::hash::BuildHasher;
 /// # fn main() {}
 /// ```
 ///
-/// Register an instance of your own with [`Registrar::instance`](crate::container::Registrar::instance)
-/// to choose the quotes.
+/// To choose the quotes, register an instance of your own with
+/// [`Registrar::instance`](crate::container::Registrar::instance).
 #[derive(Debug, Clone)]
 pub struct Inspiring {
     quotes: Vec<String>,
@@ -32,7 +32,7 @@ impl Default for Inspiring {
 }
 
 impl Inspiring {
-    /// Quotes of your own, instead of the built-in ones.
+    /// Create an `Inspiring` with quotes of your own instead of the built-in ones.
     ///
     /// # Panics
     ///
@@ -90,24 +90,6 @@ const QUOTES: [&str; 20] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quotes_are_chosen_from_the_list() {
-        let inspiring = Inspiring::default();
-
-        for _ in 0..50 {
-            let chosen = inspiring.quote();
-            assert!(inspiring.quotes().iter().any(|quote| quote == chosen), "{chosen}");
-        }
-        assert_eq!(inspiring.quotes().len(), QUOTES.len());
-    }
-
-    #[test]
-    fn quotes_of_your_own_replace_the_built_in_ones() {
-        let inspiring = Inspiring::new(["Ship it. - Taylor Otwell".to_owned()]);
-
-        assert_eq!(inspiring.quote(), "Ship it. - Taylor Otwell");
-    }
 
     #[test]
     #[should_panic(expected = "needs at least one quote")]

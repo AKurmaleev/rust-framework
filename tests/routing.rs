@@ -156,7 +156,6 @@ async fn optional_parameters_are_absent_or_typed_and_keep_the_logical_route() {
     app.get("/archive/no").await.assert_not_found();
     app.get("/archive/2026/999").await.assert_not_found();
     app.get("/archive/2026/10/extra").await.assert_not_found();
-    assert_eq!(app.routes().len(), 1);
 }
 
 #[derive(Deserialize)]
@@ -182,7 +181,7 @@ async fn requests_parse_one_route_parameter_like_params() {
 
     app.get("/teams/42").await.assert_ok().assert_json(json!([42, null]));
     app.get("/teams/42/10").await.assert_ok().assert_json(json!([42, 10]));
-    app.get("/teams/omega").await.assert_not_found();
+    app.get("/teams/laravel").await.assert_not_found();
     app.get("/teams/42/13x").await.assert_not_found();
     let missing = app.get("/missing/42").await.json();
     assert_eq!(missing[0], 500, "a missing parameter is a mistake in the code");
@@ -258,18 +257,18 @@ async fn tuples_that_dont_fit_the_route_are_server_errors() {
     app.get("/required/2026")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(failure("expected 2 parameters, got 1"));
     app.get("/short/2026").await.assert_ok().assert_json(json!([2026]));
     app.get("/short/2026/10")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(failure("expected 1 parameters, got 2"));
     app.get("/month")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(failure("expected 1 parameters, got 0"));
 }
 
@@ -302,6 +301,35 @@ async fn root_route_urls_match_url_to() {
         assert_eq!(
             laravel::url::route(home, [("page", 2)]).unwrap(),
             laravel::url::to("/?page=2")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn borrowed_named_parameters_generate_urls_without_consuming_the_collection() {
+    let app = configure(|route| {
+        route.get("/users/{user}", home);
+    })
+    .create();
+
+    app.scope(async || {
+        let parameters = [
+            (String::from("user"), String::from("a/b")),
+            (String::from("tab"), String::from("open orders")),
+        ];
+        let expected = "http://example.com:8000/users/a%2Fb?tab=open+orders";
+
+        assert_eq!(laravel::url::route(home, &parameters).unwrap(), expected);
+        assert_eq!(laravel::url::route(home, parameters.as_slice()).unwrap(), expected);
+
+        let parameters = Vec::from(parameters);
+
+        assert_eq!(laravel::url::route(home, &parameters).unwrap(), expected);
+        assert_eq!(laravel::url::route(home, parameters).unwrap(), expected);
+        assert_eq!(
+            laravel::url::route(home, [("user", "a/b"), ("tab", "open orders")]).unwrap(),
+            expected,
         );
     })
     .await;
@@ -481,13 +509,17 @@ async fn domains_and_optional_parameters_work_together_with_links_and_redirects(
             laravel::url::route(page, [("account", "acme"), ("tab", "all")]).unwrap(),
             "http://acme.example.com:8000/posts?tab=all"
         );
-        assert!(
-            laravel::url::route(page, ())
-                .unwrap_err()
-                .to_string()
-                .contains("account")
+        assert_eq!(
+            laravel::url::route(page, ()).unwrap_err().to_string(),
+            "missing parameter `account` for `http::routing::page` ({account}.example.com/posts/{page?})"
         );
-        assert!(laravel::url::route(page, [("account", "evil.com")]).is_err());
+        assert_eq!(
+            laravel::url::route(page, [("account", "evil.com")])
+                .unwrap_err()
+                .to_string(),
+            "parameter `account` for `http::routing::page` ({account}.example.com/posts/{page?}) can't be \
+             filled: `evil.com` isn't a single host label"
+        );
     })
     .await;
 }
@@ -513,6 +545,23 @@ async fn optional_routes_generate_unambiguous_urls() {
         );
         assert!(laravel::url::route(archive, [("month", 10)]).is_err());
         assert!(laravel::url::route(archive, (2026, 10, 1)).is_err());
+
+        let month: Option<u8> = None;
+        assert_eq!(
+            laravel::url::route(archive, (2026, month)).unwrap(),
+            "http://example.com:8000/archive/2026"
+        );
+        assert_eq!(
+            laravel::url::route(archive, (2026, Some(10))).unwrap(),
+            "http://example.com:8000/archive/2026/10"
+        );
+        assert_eq!(
+            laravel::url::route(archive, (None::<u16>, Some(10)))
+                .unwrap_err()
+                .to_string(),
+            "parameter `month` for `http::routing::archive` (/archive/{year?}/{month?}) \
+             can't be filled while `year` before it is left out"
+        );
     })
     .await;
 }
@@ -531,9 +580,12 @@ async fn urls_given_more_parameters_than_the_route_has_fail() {
     app.scope(async || {
         assert_eq!(
             laravel::url::route(comment, (1, 2)).unwrap_err().to_string(),
-            "unused parameter `2` for `integration::routing::comment` (/comments/{comment})"
+            "unused parameter `2` for `http::routing::comment` (/comments/{comment})"
         );
-        assert!(laravel::url::route(page, ("acme", 2, 3)).is_err());
+        assert_eq!(
+            laravel::url::route(page, ("acme", 2, 3)).unwrap_err().to_string(),
+            "unused parameter `3` for `http::routing::page` ({account}.example.com/posts/{page?})"
+        );
         assert!(laravel::url::signed_route(comment, (1, 2)).is_err());
     })
     .await;
@@ -548,7 +600,7 @@ async fn empty_values_dont_fill_required_parameters() {
     app.scope(async || {
         assert_eq!(
             laravel::url::route(comment, "").unwrap_err().to_string(),
-            "missing parameter `comment` for `integration::routing::comment` (/comments/{comment})"
+            "missing parameter `comment` for `http::routing::comment` (/comments/{comment})"
         );
     })
     .await;
@@ -632,10 +684,10 @@ async fn domain_fallbacks_are_scoped_and_do_not_hide_generic_routes_or_files() {
         .header("host", "acme.example.com")
         .await
         .assert_see("file");
-    app.get("/teams/omega/missing")
+    app.get("/teams/laravel/missing")
         .header("host", "acme.example.com")
         .await
-        .assert_see("acme:omega fallback");
+        .assert_see("acme:laravel fallback");
 }
 
 #[tokio::test]
@@ -646,7 +698,10 @@ async fn methods_and_limits_survive_domain_dispatch() {
             route.delete("/users", || async { "deleted" });
             route
                 .post("/tiny/{id?}", |request: Request| async move {
-                    request.all().len().to_string()
+                    request
+                        .parse::<serde_json::Map<String, serde_json::Value>>()
+                        .map_or(0, |input| input.len())
+                        .to_string()
                 })
                 .middleware(LimitBody::bytes(10));
         });
@@ -693,7 +748,7 @@ async fn methods_and_limits_survive_domain_dispatch() {
 async fn signed_urls_cover_the_generated_domain() {
     let app = configure(|route| {
         route.domain("{account}.example.com").group(|route| {
-            route.get("/posts/{page?}", page).middleware(ValidateSignature::new());
+            route.get("/posts/{page?}", page).middleware(ValidateSignature);
         });
     })
     .create();
@@ -723,7 +778,7 @@ async fn static_route_text_matches_and_links_in_its_percent_encoded_form() {
     let app = configure(|route| {
         route.get("/café", cafe);
         route.get("/{{hello}}/{id}", literal_braces);
-        route.get("/signé", signed_cafe).middleware(ValidateSignature::new());
+        route.get("/signé", signed_cafe).middleware(ValidateSignature);
         route.get("/@team:a+b", || async { "sub-delimiters" });
     })
     .create();
@@ -764,7 +819,7 @@ async fn route_listing_includes_domains_and_logical_optional_patterns() {
     let result = app.command("route:list --json").await;
     result.assert_successful();
     let routes: serde_json::Value = serde_json::from_str(result.output()).unwrap();
-    assert_eq!(routes.as_array().unwrap().len(), 1);
+    assert_eq!(routes.as_array().unwrap().len(), 2, "with the workflow resume route");
     assert_eq!(routes[0]["domain"], "{account}.example.com");
     assert_eq!(routes[0]["uri"], "/posts/{page?}");
     app.command("route:list")
@@ -783,6 +838,9 @@ fn malformed_patterns_and_optional_route_conflicts_fail_at_startup() {
         ("/files/*", "in braces"),
         ("/posts/{id", "unmatched brace"),
         ("/posts/a}b", "unmatched brace"),
+        ("/posts/{post:}", "isn't a field name"),
+        ("/posts/{post:title-slug}", "isn't a field name"),
+        ("/files/{*path:name}", "a wildcard parameter can't bind a model"),
     ] {
         let error = configure(move |route| {
             route.get(uri, || async {});
@@ -942,17 +1000,6 @@ async fn fallbacks_take_route_middleware_and_opt_out_of_their_groups() {
         .assert_see("acme")
         .assert_header("x-account", "yes")
         .assert_header_missing("x-group");
-
-    let middleware = |uri: &str, domain: Option<&str>| {
-        let route = app
-            .routes()
-            .iter()
-            .find(|route| route.uri == uri && route.domain.as_deref() == domain);
-        route.unwrap().middleware.len()
-    };
-    assert_eq!(middleware("/{fallback}", None), 2);
-    assert_eq!(middleware("/admin/{fallback}", None), 0);
-    assert_eq!(middleware("/{fallback}", Some("{account}.example.com")), 1);
 }
 
 #[tokio::test]
@@ -1012,9 +1059,11 @@ async fn interleaved_domains_follow_matching_route_registration_order() {
         });
         route.domain("admin.example.com").group(|route| {
             route.get("/dashboard", || async { "specific" });
+            route.fallback(|| async { "specific fallback" });
         });
         route.domain("{account}.example.com").group(|route| {
             route.get("/dashboard", || async { "broad" });
+            route.fallback(|| async { "broad fallback" });
         });
     })
     .create();
@@ -1022,26 +1071,30 @@ async fn interleaved_domains_follow_matching_route_registration_order() {
         .header("host", "admin.example.com")
         .await
         .assert_see("specific");
-}
-
-#[tokio::test]
-async fn interleaved_domain_fallbacks_follow_registration_order() {
-    let app = configure(|route| {
-        route.domain("{account}.example.com").group(|route| {
-            route.get("/other", || async { "other" });
-        });
-        route.domain("admin.example.com").group(|route| {
-            route.fallback(|| async { "specific" });
-        });
-        route.domain("{account}.example.com").group(|route| {
-            route.fallback(|| async { "broad" });
-        });
-    })
-    .create();
     app.get("/missing")
         .header("host", "admin.example.com")
         .await
-        .assert_see("specific");
+        .assert_see("specific fallback");
+}
+
+#[tokio::test]
+async fn a_later_fallback_for_the_same_prefix_replaces_an_earlier_one() {
+    let app = configure(|route| {
+        route.fallback(|| async { "package" });
+        route.prefix("/api").group(|route| {
+            route.fallback(|| async { "api" });
+        });
+        route.fallback(|| async { "application" });
+    })
+    .create();
+
+    app.get("/missing").await.assert_see("application");
+    app.get("/api/missing").await.assert_see("api");
+    assert_eq!(
+        app.routes().len(),
+        3,
+        "the two fallbacks that remain and the workflow resume route"
+    );
 }
 
 #[tokio::test]
@@ -1128,22 +1181,28 @@ async fn params_that_dont_fit_the_route_are_server_errors() {
     app.get("/members/1")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(json!({
             "message": "the route's parameters don't fit the handler's `Params`: missing field `member`"
         }));
     app.get("/members/1")
         .header("host", "acme.example.com")
         .await
-        .assert_server_error();
+        .assert_internal_server_error();
     app.get("/strict/1")
         .header("host", "acme.example.com")
         .await
-        .assert_server_error();
+        .assert_internal_server_error();
 }
 
 #[tokio::test]
 async fn request_route_helpers_keep_route_parameters_separate_from_input() {
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Submitted {
+        account: Option<String>,
+        user: Option<i64>,
+    }
+
     struct BeforeRouting;
     impl Middleware for BeforeRouting {
         async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
@@ -1166,8 +1225,8 @@ async fn request_route_helpers_keep_route_parameters_separate_from_input() {
                         "route_account": request.route("account"),
                         "route_user": request.route("user"),
                         "missing": request.route("missing"),
-                        "input_account": request.string("account"),
-                        "input_user": request.integer("user"),
+                        "input_account": request.parse::<Submitted>().ok().and_then(|input| input.account),
+                        "input_user": request.parse::<Submitted>().ok().and_then(|input| input.user),
                         "uri": route.uri(),
                         "domain": route.domain(),
                     }))
@@ -1212,29 +1271,127 @@ async fn generated_urls_keep_dot_segment_parameters_on_their_route() {
         .assert_see("a/../../admin");
 }
 
-#[tokio::test]
-async fn optional_parameters_link_from_options() {
-    let app = configure(|route| {
-        route.get("/archive/{year?}/{month?}", archive);
-    })
-    .create();
-    app.scope(async || {
-        let month: Option<u8> = None;
+#[cfg(feature = "database-sqlite")]
+mod scoped_custom_key_ancestors {
+    use std::sync::{Arc, Mutex};
+
+    use laravel::Application;
+    use laravel::config::Env;
+    use laravel::config::database::ConnectionConfig;
+    use laravel::db;
+    use laravel::model::{BelongsTo, HasMany, create, model};
+    use laravel::testing::MakesHttpRequests;
+
+    #[model]
+    pub struct Org {
+        pub id: i64,
+        pub name: String,
+        #[has_many]
+        pub members: HasMany<Member>,
+    }
+
+    #[model]
+    pub struct Member {
+        pub id: i64,
+        pub org_id: i64,
+        pub name: String,
+        #[belongs_to]
+        pub org: BelongsTo<Org>,
+        #[has_many]
+        pub notes: HasMany<Note>,
+    }
+
+    #[model]
+    pub struct Note {
+        pub id: i64,
+        pub member_id: i64,
+        pub slug: String,
+        #[belongs_to]
+        pub member: BelongsTo<Member>,
+    }
+
+    #[tokio::test]
+    async fn custom_key_scoping_does_not_scope_unscoped_ancestors_or_requery_them() -> laravel::Result<()> {
+        let selects = Arc::new(Mutex::new(Vec::new()));
+        let app = Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing")]))
+            .with_config(|config, _| {
+                let mut connection = ConnectionConfig::new("sqlite::memory:");
+                connection.max_connections = 1;
+                config.database.default = "sqlite".to_owned();
+                config.database.add_connection("sqlite", connection);
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get(
+                        "/orgs/{org}/members/{member}/notes/{note:slug}",
+                        |org: Org, member: Member, note: Note| async move {
+                            format!("{}:{}:{}", org.name, member.name, note.slug)
+                        },
+                    );
+                });
+            })
+            .create();
+
+        app.scope(async || -> laravel::Result<()> {
+            db::query!("CREATE TABLE orgs (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+                .statement()
+                .await?;
+            db::query!("CREATE TABLE members (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL, name TEXT NOT NULL)")
+                .statement()
+                .await?;
+            db::query!("CREATE TABLE notes (id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL, slug TEXT NOT NULL)")
+                .statement()
+                .await?;
+
+            let acme = create!(Org { name: "Acme" }).await?;
+            let beta = create!(Org { name: "Beta" }).await?;
+            let alice = create!(Member {
+                org_id: acme.id,
+                name: "Alice"
+            })
+            .await?;
+            let bob = create!(Member {
+                org_id: beta.id,
+                name: "Bob"
+            })
+            .await?;
+            let _ = create!(Note {
+                member_id: alice.id,
+                slug: "intro"
+            })
+            .await?;
+            let _ = create!(Note {
+                member_id: bob.id,
+                slug: "hello"
+            })
+            .await?;
+
+            let recorded = Arc::clone(&selects);
+            db::listen(move |query| {
+                if query.sql.starts_with("select") {
+                    recorded.lock().unwrap().push(query.sql.clone());
+                }
+            });
+
+            Ok(())
+        })
+        .await?;
+
+        // `{member}` binds by primary key (not scoped to `{org}`), while `{note:slug}` scopes to `{member}`...
+        app.get("/orgs/1/members/2/notes/hello")
+            .await
+            .assert_ok()
+            .assert_see("Acme:Bob:hello");
         assert_eq!(
-            laravel::url::route(archive, (2026, month)).unwrap(),
-            "http://example.com:8000/archive/2026"
+            selects.lock().unwrap().len(),
+            3,
+            "each model should be queried once: org, member, and note"
         );
-        assert_eq!(
-            laravel::url::route(archive, (2026, Some(10))).unwrap(),
-            "http://example.com:8000/archive/2026/10"
-        );
-        assert_eq!(
-            laravel::url::route(archive, (None::<u16>, Some(10)))
-                .unwrap_err()
-                .to_string(),
-            "parameter `month` for `integration::routing::archive` (/archive/{year?}/{month?}) \
-             can't be filled while `year` before it is left out"
-        );
-    })
-    .await;
+
+        // `{note:slug}` still belongs to `{member}`: Bob doesn't own Alice's note...
+        app.get("/orgs/1/members/2/notes/intro").await.assert_not_found();
+
+        Ok(())
+    }
 }

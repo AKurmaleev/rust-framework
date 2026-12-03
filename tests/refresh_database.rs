@@ -83,7 +83,8 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
         })?;
     }
 
-    assert_eq!(files(&root), ["database_1.sqlite"]);
+    // This crate's tests compile with `cfg(test)`, so they get the copies for unit tests.
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
     Ok(())
 }
 
@@ -108,7 +109,7 @@ fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Resu
         Ok(())
     })?;
 
-    assert_eq!(files(&root), ["database_1.sqlite", "database_2.sqlite"]);
+    assert_eq!(files(&root), ["database_unit_1.sqlite", "database_unit_2.sqlite"]);
     Ok(())
 }
 
@@ -138,7 +139,7 @@ fn a_database_that_a_test_committed_to_is_rebuilt_for_the_next_test() -> laravel
 }
 
 #[test]
-fn changed_migrations_rebuild_the_database() -> laravel::Result<()> {
+fn a_new_build_of_the_migrations_rebuilds_the_database() -> laravel::Result<()> {
     let root = TempDir::new("refresh-changed");
     let url = sqlite(&root);
     let tables = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'audits')";
@@ -195,7 +196,6 @@ async fn application_transactions_commit_into_the_tests_transaction_and_run_afte
 }
 
 #[model]
-#[derive(Clone, Debug)]
 pub struct User {
     pub id: i64,
     pub email: String,
@@ -272,7 +272,7 @@ fn disposable(url: &str, purpose: &str) -> (String, String) {
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
     (
         server.to_owned(),
-        format!("omega_refresh_{purpose}_{}", std::process::id()),
+        format!("laravel_refresh_{purpose}_{}", std::process::id()),
     )
 }
 
@@ -295,9 +295,9 @@ fn drop_postgres_slots(server: &str, name: &str) -> laravel::Result<()> {
 
 #[cfg(feature = "database-postgres")]
 #[test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_queries() -> laravel::Result<()> {
-    let (server, name) = disposable(&std::env::var("OMEGA_TEST_POSTGRES_URL")?, "concurrent");
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "concurrent");
     let url = format!("{server}/{name}");
     let unique = "CREATE UNIQUE INDEX users_email_unique ON users (email)";
     let insert = "INSERT INTO users (email) VALUES ('taylor@laravel.com')";
@@ -332,9 +332,9 @@ fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_quer
 
 #[cfg(feature = "database-postgres")]
 #[test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 fn postgres_cache_and_its_locks_work_inside_an_application_transaction() -> laravel::Result<()> {
-    let (server, name) = disposable(&std::env::var("OMEGA_TEST_POSTGRES_URL")?, "stores");
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "stores");
     let mut migrations = users();
     migrations.add(laravel::db::migrations!("tests/fixtures/migrations/cache"));
 
@@ -377,9 +377,9 @@ fn postgres_cache_and_its_locks_work_inside_an_application_transaction() -> lara
 
 #[cfg(feature = "database-mysql")]
 #[test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 fn mysql_rebuilds_a_database_after_ddl_commits_a_tests_transaction() -> laravel::Result<()> {
-    let url = std::env::var("OMEGA_TEST_MYSQL_URL")?;
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
     let (server, name) = disposable(&url, "ddl");
     let configured = format!("{server}/{name}");
 

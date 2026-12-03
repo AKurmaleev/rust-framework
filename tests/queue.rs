@@ -5,7 +5,7 @@ use laravel::config::Env;
 use laravel::container::Inject;
 use laravel::foundation::StartupError;
 use laravel::queue::Queueable;
-use laravel::queue::{self, Attempt, Job, job};
+use laravel::queue::{self, Attempt, job};
 use laravel::testing::{MakesHttpRequests, RunsJobs};
 use laravel::time::ToSpan;
 
@@ -117,20 +117,6 @@ fn configure(connection: &'static str) -> laravel::foundation::ApplicationBuilde
 
 async fn records(app: &Application) -> Vec<String> {
     app.resolve::<Records>().await.all()
-}
-
-#[tokio::test]
-async fn jobs_are_named_by_their_path_unless_they_choose_a_name() {
-    assert_eq!(Ping::NAME, "integration::queue::Ping");
-    assert_eq!(Renamed::NAME, "podcasts.renamed");
-
-    let options = ProcessPodcast::options();
-    assert_eq!(options.queue, Some("podcasts"));
-    assert_eq!(options.tries, Some(3));
-    assert_eq!(options.backoff, [10.seconds(), 1.minutes()]);
-    assert_eq!(options.timeout, Some(2.minutes().into()));
-    assert_eq!(options.retry_for, Some(1.hours().into()));
-    assert_eq!(Ping::options(), queue::JobOptions::new());
 }
 
 #[tokio::test]
@@ -410,7 +396,7 @@ async fn selective_fakes_let_other_jobs_run_and_dropping_a_fake_restores_dispatc
 
 #[tokio::test]
 #[should_panic(
-    expected = "expected job `integration::queue::Ping` to be pushed at least once; recorded jobs: [\"podcasts.renamed\"]"
+    expected = "expected job `queue::queue::Ping` to be pushed at least once; recorded jobs: [\"podcasts.renamed\"]"
 )]
 async fn failed_fake_assertions_name_the_recorded_jobs() {
     let app = configure("sync").create();
@@ -482,7 +468,7 @@ async fn test_jobs_report_how_an_attempt_ended() {
 
 #[tokio::test]
 #[should_panic(
-    expected = "expected job `integration::queue::ProcessPodcast` to be released for 60s, but it was released for 30s"
+    expected = "expected job `queue::queue::ProcessPodcast` to be released for 60s, but it was released for 30s"
 )]
 async fn failed_test_job_assertions_say_how_the_job_ended() {
     let app = configure("discard").create();
@@ -505,7 +491,7 @@ async fn missing_services_fail_the_job_naming_it() {
     let result = app.job(NeedsMailer).await;
     let error = result.assert_failed().error().unwrap().to_string();
     assert!(
-        error.contains("injecting `integration::queue::NeedsMailer` failed"),
+        error.contains("injecting `queue::queue::NeedsMailer` failed"),
         "{error}"
     );
 }
@@ -513,49 +499,12 @@ async fn missing_services_fail_the_job_naming_it() {
 #[cfg(feature = "database")]
 pub(crate) mod database {
     use laravel::config::database::ConnectionConfig;
-    use laravel::db::{self, AnyConnection, Driver};
+    use laravel::db::{self, AnyConnection};
     use serde_json::Value;
 
     use super::*;
 
-    pub(crate) fn create_table(driver: Driver) -> &'static str {
-        match driver {
-            Driver::Postgres => {
-                "CREATE TABLE jobs (
-                    id BIGSERIAL PRIMARY KEY,
-                    queue VARCHAR(255) NOT NULL,
-                    payload TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    reserved_at BIGINT,
-                    available_at BIGINT NOT NULL,
-                    created_at BIGINT NOT NULL
-                )"
-            }
-            Driver::MySql | Driver::MariaDb => {
-                "CREATE TABLE jobs (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    queue VARCHAR(255) NOT NULL,
-                    payload LONGTEXT NOT NULL,
-                    attempts INT NOT NULL DEFAULT 0,
-                    reserved_at BIGINT NULL,
-                    available_at BIGINT NOT NULL,
-                    created_at BIGINT NOT NULL,
-                    INDEX jobs_queue_index (queue)
-                )"
-            }
-            _ => {
-                "CREATE TABLE jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    queue VARCHAR(255) NOT NULL,
-                    payload TEXT NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    reserved_at BIGINT,
-                    available_at BIGINT NOT NULL,
-                    created_at BIGINT NOT NULL
-                )"
-            }
-        }
-    }
+    pub(crate) use crate::support::queue::{create_failed_table, create_table};
 
     pub(crate) async fn application(url: impl Into<String>) -> Application {
         let url = url.into();
@@ -584,9 +533,9 @@ pub(crate) mod database {
         queue: String,
         payload: String,
         attempts: i64,
-        reserved_at: Option<i64>,
-        available_at: i64,
-        created_at: i64,
+        reserved_at: Option<laravel::time::Timestamp>,
+        available_at: laravel::time::Timestamp,
+        created_at: laravel::time::Timestamp,
     }
 
     async fn rows(connection: &AnyConnection) -> Vec<Row> {
@@ -595,44 +544,6 @@ pub(crate) mod database {
             .select_as()
             .await
             .unwrap()
-    }
-
-    pub(crate) fn create_failed_table(driver: Driver) -> &'static str {
-        match driver {
-            Driver::Postgres => {
-                "CREATE TABLE failed_jobs (
-                    id BIGSERIAL PRIMARY KEY,
-                    job_id VARCHAR(36) NOT NULL UNIQUE,
-                    connection VARCHAR(255) NOT NULL,
-                    queue VARCHAR(255) NOT NULL,
-                    payload TEXT NOT NULL,
-                    error TEXT NOT NULL,
-                    failed_at BIGINT NOT NULL
-                )"
-            }
-            Driver::MySql | Driver::MariaDb => {
-                "CREATE TABLE failed_jobs (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    job_id VARCHAR(36) NOT NULL UNIQUE,
-                    connection VARCHAR(255) NOT NULL,
-                    queue VARCHAR(255) NOT NULL,
-                    payload LONGTEXT NOT NULL,
-                    error LONGTEXT NOT NULL,
-                    failed_at BIGINT NOT NULL
-                )"
-            }
-            _ => {
-                "CREATE TABLE failed_jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id VARCHAR(36) NOT NULL UNIQUE,
-                    connection VARCHAR(255) NOT NULL,
-                    queue VARCHAR(255) NOT NULL,
-                    payload TEXT NOT NULL,
-                    error TEXT NOT NULL,
-                    failed_at BIGINT NOT NULL
-                )"
-            }
-        }
     }
 
     #[tokio::test]
@@ -676,12 +587,12 @@ pub(crate) mod database {
         assert!(records(app).await.is_empty(), "nothing runs until a worker takes it");
         let queues: Vec<_> = rows
             .iter()
-            .map(|row| (row.queue.as_str(), row.available_at - now))
+            .map(|row| (row.queue.as_str(), row.available_at.as_second() - now))
             .collect();
         assert_eq!(queues, [("podcasts", 0), ("default", 90), ("later", 3600)]);
         assert!(
             rows.iter()
-                .all(|row| row.attempts == 0 && row.reserved_at.is_none() && row.created_at == now)
+                .all(|row| row.attempts == 0 && row.reserved_at.is_none() && row.created_at.as_second() == now)
         );
 
         let payload: Value = serde_json::from_str(&rows[0].payload).unwrap();
@@ -690,7 +601,7 @@ pub(crate) mod database {
             serde_json::json!({
                 "version": 1,
                 "id": first.to_string(),
-                "job": "integration::queue::ProcessPodcast",
+                "job": "queue::queue::ProcessPodcast",
                 "data": { "podcast_id": 42, "outcome": null },
                 "context": { "tenant": "acme" },
                 "hidden_context": { "token": "secret" },

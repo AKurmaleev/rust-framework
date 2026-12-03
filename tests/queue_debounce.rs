@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use laravel::Application;
+use laravel::cache::{MemoryStore, Store};
 use laravel::config::Env;
+use laravel::config::cache::StoreConfig;
 use laravel::container::Inject;
 use laravel::queue::Queueable;
 use laravel::queue::{self, Attempt, IntoMiddleware, Next, job, middleware};
@@ -45,26 +47,65 @@ impl RebuildSitemap {
     }
 }
 
+/// A store whose writes give way to other tasks once they're done, as a shared store's round
+/// trips do.
+#[derive(Default)]
+struct SharedStore(MemoryStore);
+
+impl Store for SharedStore {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        self.0.get(key).await
+    }
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.0.put(key, value, ttl).await?;
+        tokio::task::yield_now().await;
+        Ok(())
+    }
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.0.add(key, value, ttl).await
+    }
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.0.increment(key, by).await
+    }
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.0.forget(key).await
+    }
+    async fn flush(&self) -> laravel::Result<()> {
+        self.0.flush().await
+    }
+}
+
 #[tokio::test]
-async fn the_sync_connection_runs_every_dispatch_straight_away() {
+async fn concurrent_dispatches_on_the_sync_connection_all_run() {
     let app = Application::configure()
-        .replace_env(Env::default())
-        .with_config(|config, _| config.queue.default = "sync".into())
+        .replace_env(Env::from_iter([("CACHE_STORE", "shared")]))
+        .with_config(|config, _| {
+            config.queue.default = "sync".into();
+            config.cache.add_store("shared", StoreConfig::custom("shared"));
+        })
         .with_services(|services| {
             services.instance(Records::default());
+            services
+                .cache()
+                .extend("shared", |_app, _definition| async { Ok(SharedStore::default()) });
         })
         .create();
 
     app.scope(async || {
-        Reindex::new(1, "first").dispatch().await?;
-        Reindex::new(1, "second").dispatch().await?;
+        let (first, second) = tokio::join!(
+            Reindex::new(1, "first").dispatch(),
+            Reindex::new(1, "second").dispatch()
+        );
+        first.and(second)?;
         Reindex::new(1, "third").dispatch_sync().await
     })
     .await
     .unwrap();
 
+    let mut records = app.resolve::<Records>().await.all();
+    records[..2].sort();
     assert_eq!(
-        app.resolve::<Records>().await.all(),
+        records,
         ["reindexed 1 at first", "reindexed 1 at second", "reindexed 1 at third"]
     );
 }
@@ -257,7 +298,7 @@ mod database {
 
     #[derive(db::FromRow)]
     struct Row {
-        available_at: i64,
+        available_at: Timestamp,
     }
 
     async fn available_at(app: &Application) -> Vec<i64> {
@@ -271,7 +312,7 @@ mod database {
             .await
             .unwrap();
 
-        rows.into_iter().map(|row| row.available_at - NOW).collect()
+        rows.into_iter().map(|row| row.available_at.as_second() - NOW).collect()
     }
 
     async fn records(app: &Application) -> Vec<String> {
@@ -316,11 +357,11 @@ mod database {
         assert_eq!(
             app.resolve::<Seen>().await.0.all(),
             [
-                "integration::queue_debounce::RebuildSitemap succeeded",
-                "integration::queue_debounce::Reindex debounced",
-                "integration::queue_debounce::Reindex succeeded",
-                "integration::queue_debounce::Reindex succeeded",
-                "integration::queue_debounce::RebuildSitemap debounced",
+                "queue::queue_debounce::RebuildSitemap succeeded",
+                "queue::queue_debounce::Reindex debounced",
+                "queue::queue_debounce::Reindex succeeded",
+                "queue::queue_debounce::Reindex succeeded",
+                "queue::queue_debounce::RebuildSitemap debounced",
             ]
         );
         assert!(available_at(&app).await.is_empty());

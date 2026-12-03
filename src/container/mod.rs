@@ -5,21 +5,22 @@
 //! pools, that handlers shouldn't build on every request. Register each one once,
 //! and the container builds it the first time something asks for it:
 //!
-//! - [`#[singleton]`](singleton) turns an async function into the factory of the
-//!   service it returns, and [`#[derive(Service)]`](derive@Service) builds a struct
-//!   from its fields. The application finds both without registration.
-//! - [`Registrar`] registers services from a provider or `with_services`, with
-//!   [`instance`](Registrar::instance), [`singleton`](Registrar::singleton) and
-//!   [`bind`](Registrar::bind).
-//! - Handlers take an [`Inject`] argument. Other code calls [`resolve`], and
-//!   factories and boot hooks use their [`Container`].
+//! - Put [`#[singleton]`](singleton) or [`#[bind]`](bind) on an async function, which becomes
+//!   the factory of the service it returns, or on a struct, which the container builds from its
+//!   `#[inject]` fields. The application discovers both without any registration.
+//! - Call [`instance`](Registrar::instance), [`singleton`](Registrar::singleton), or
+//!   [`bind`](Registrar::bind) on the [`Registrar`] that a service provider or `with_services`
+//!   callback receives.
+//! - To use a service, a handler takes an [`Inject`] argument. Other code calls [`resolve`], and
+//!   factories and boot hooks resolve services through the [`Container`] they receive.
 //!
-//! A singleton is built once and shared. A transient service is built on every
-//! resolution. A missing service, a cycle or a failing factory fails that
-//! resolution, and the next resolution builds a failed service again. A task that a factory
-//! spawns with [`task::spawn`](crate::task::spawn) fails with the cycle error when it resolves
-//! the factory's own service before the factory returns, since the factory may be waiting for
-//! the task.
+//! The container builds a singleton once and shares it, and builds a transient service on every
+//! resolution. A resolution fails when the service isn't registered, when it depends on itself,
+//! or when its factory fails. After a failure, the next resolution builds the service again.
+//!
+//! A factory may spawn a task with [`task::spawn`](crate::task::spawn). If that task resolves the
+//! factory's own service before the factory returns, the resolution fails with the same error as
+//! a service that depends on itself, because the factory may be waiting for the task.
 //!
 //! ```
 //! use laravel::config::Section;
@@ -54,371 +55,25 @@
 //! }
 //! ```
 //!
-//! See the [service container guide](https://github.com/laravel/rust-framework/blob/main/docs/container.md).
+//! See the [service container guide](https://github.com/laravel/rust-framework/blob/0.x/docs/container.md).
 
-mod callback;
-mod lazy;
 mod registrar;
-mod services;
 
+pub(crate) use laravel_core::container::*;
 #[doc(hidden)]
-pub use callback::Requirement;
-pub(crate) use callback::{BoxedCall, boxed, describe};
-pub use callback::{Callback, CallbackResult};
-pub(crate) use lazy::{Lazy, LazyDriver};
-pub use registrar::Registrar;
+pub use laravel_core::container::{__Dependency, __Injectable, Requirement};
+#[doc(inline)]
+pub use laravel_core::container::{Callback, CallbackResult, Container, Inject, bind, resolve, singleton};
+
+pub use self::registrar::Registrar;
 #[doc(hidden)]
-pub use registrar::{__Registration, __Service};
-pub use services::Container;
-pub(crate) use services::{BuildScope, Services};
-
-use std::any::{TypeId, type_name};
-use std::fmt;
-use std::future::Future;
-use std::ops::Deref;
-use std::panic::Location;
-use std::sync::Arc;
-
-use axum::extract::FromRequestParts;
-use http::StatusCode;
-use http::request::Parts;
-
-use crate::context::Context;
-use crate::error::{Error, Result};
-
-/// Registers an async function as the factory of the service it returns.
-///
-/// The function returns `laravel::Result<T>`, where `T` is the service. It runs the first time
-/// something resolves `T`, as a factory given to [`Registrar::singleton`] does, and the container
-/// shares the result. If it fails, the next resolution runs it again.
-///
-/// The container resolves the function's arguments as it builds the service: [`Inject<T>`] and
-/// `Arc<T>` for other services, [`Section<T>`](struct@crate::config::Section) for a config section,
-/// and a [`Container`] for services the factory decides to resolve as it runs.
-///
-/// Applications discover these functions in their `app` library crate, and packages opt in
-/// with [`Registrar::discover`]. Discovered services register after providers' services and before the
-/// application's `with_services` callbacks, so the application can still replace them. The module
-/// that holds the function must be declared, or Rust doesn't compile it and it isn't discovered.
-///
-/// `#[singleton(as = dyn Trait)]` also registers the service under a trait contract, as the
-/// same instance. Repeat `as = ..` for several contracts.
-///
-/// ```
-/// use laravel::config::Section;
-/// use laravel::container::{Inject, singleton};
-///
-/// pub struct StripeConfig { key: String }
-/// pub struct HttpClient;
-/// pub struct Stripe { key: String }
-///
-/// pub trait Billing: Send + Sync {}
-/// impl Billing for Stripe {}
-///
-/// #[singleton(as = dyn Billing)]
-/// async fn stripe(config: Section<StripeConfig>, http: Inject<HttpClient>) -> laravel::Result<Stripe> {
-///     Ok(Stripe { key: config.key.clone() })
-/// }
-/// ```
-///
-/// ```compile_fail
-/// #[laravel::container::singleton]
-/// async fn invalid(number: u32) -> laravel::Result<String> { Ok(number.to_string()) }
-/// ```
-pub use laravel_rust_macros::singleton;
-
-/// Registers a struct as a service, built from its resolved fields.
-///
-/// The container resolves each field the way it resolves a [`#[singleton]`](singleton) function's
-/// arguments: `Arc<T>` and [`Inject<T>`] for other services, [`Section<T>`](struct@crate::config::Section)
-/// for a config section, or a [`Container`]. Mark a field `#[service(default)]` to start it from its
-/// type's [`Default`] instead. Mark the struct `#[service(as = dyn Trait)]` to also register it under a
-/// trait contract. The application discovers the struct as it discovers `#[singleton]` functions.
-///
-/// Services are singletons by default. Add `#[service(transient)]` to build a fresh
-/// instance on each resolution. Contracts inherit that lifetime:
-/// `#[service(transient, as = dyn Trait)]` resolves the concrete service anew each time.
-///
-/// ```
-/// use std::sync::Arc;
-/// use std::sync::atomic::AtomicU64;
-/// use laravel::container::Service;
-///
-/// pub struct Inventory;
-/// pub struct Stripe;
-///
-/// #[derive(Service)]
-/// pub struct Checkout {
-///     inventory: Arc<Inventory>,
-///     stripe: Arc<Stripe>,
-///     #[service(default)]
-///     orders: AtomicU64,
-/// }
-/// ```
-///
-/// ```
-/// use laravel::container::Service;
-/// #[derive(Service)]
-/// #[service(transient)]
-/// pub struct Report;
-/// ```
-pub use laravel_rust_macros::Service;
-
-/// A value a [`#[singleton]`](singleton) function or [`#[derive(Service)]`](Service) struct
-/// receives as its service is built.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` can't be given to a service as it's built",
-    label = "expected `Inject<T>`, `Arc<T>`, `Section<T>` or `Container`",
-    note = "services receive other services as `Inject<T>` or `Arc<T>`, config sections as `Section<T>`, \
-            and a `Container` for anything else; mark a struct's field `#[service(default)]` to use its default"
-)]
-pub trait __Dependency: Sized + Send + 'static {
-    fn resolve(container: &Container) -> impl Future<Output = Result<Self>> + Send;
-}
-
-impl<T: ?Sized + Send + Sync + 'static> __Dependency for Inject<T> {
-    async fn resolve(container: &Container) -> Result<Self> {
-        container.resolve().await.map(Inject)
-    }
-}
-
-impl<T: ?Sized + Send + Sync + 'static> __Dependency for Arc<T> {
-    async fn resolve(container: &Container) -> Result<Self> {
-        container.resolve().await
-    }
-}
-
-impl __Dependency for Container {
-    async fn resolve(container: &Container) -> Result<Self> {
-        Ok(container.clone())
-    }
-}
-
-/// A service or config section that a job, listener, callback, feature or command receives as it runs,
-/// resolved in the current context for the `owner` it names in errors.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` can't be injected",
-    label = "expected `Inject<T>` or `Section<T>`",
-    note = "take services as `Inject<T>` and config sections as `Section<T>`"
-)]
-pub trait __Injectable: sealed::Injectable + Sized + Send + 'static {
-    fn resolve(owner: &'static str) -> impl Future<Output = Result<Self>> + Send;
-
-    /// The service this injects, so its owner can check that it's registered before it runs.
-    fn requirement() -> Option<Requirement> {
-        None
-    }
-}
-
-impl<T: ?Sized + Send + Sync + 'static> __Injectable for Inject<T> {
-    fn resolve(owner: &'static str) -> impl Future<Output = Result<Self>> + Send {
-        let context = Context::expect(owner);
-
-        async move {
-            inject(&context)
-                .await
-                .map_err(|error| error.for_boot(format!("injecting `{owner}` failed")))
-        }
-    }
-
-    fn requirement() -> Option<Requirement> {
-        Some(Requirement {
-            type_id: TypeId::of::<T>(),
-            name: type_name::<T>(),
-        })
-    }
-}
-
-impl<T: Send + Sync + 'static> __Injectable for crate::config::Section<T> {
-    fn resolve(owner: &'static str) -> impl Future<Output = Result<Self>> + Send {
-        std::future::ready(Self::of(Context::expect(owner).config()))
-    }
-}
-
-mod sealed {
-    pub trait Injectable {}
-    impl<T: ?Sized + Send + Sync + 'static> Injectable for super::Inject<T> {}
-    impl<T: Send + Sync + 'static> Injectable for crate::config::Section<T> {}
-}
-
-pub(crate) fn boot_error(message: impl Into<String>) -> Error {
-    crate::abort_with(StatusCode::INTERNAL_SERVER_ERROR, message)
-}
-
-/// Resolves a service from the container, from anywhere the application runs.
-///
-/// Handlers usually take an [`Inject`] argument instead. Use `resolve` in code that has no such
-/// argument, such as a scheduled task or the closure given to [`once`](crate::once()).
-///
-/// ```no_run
-/// # #[derive(Clone)] pub struct Plan;
-/// pub struct Billing;
-/// impl Billing { async fn plan(&self) -> Option<Plan> { None } }
-///
-/// pub async fn plan() -> laravel::Result<Option<Plan>> {
-///     Ok(laravel::resolve::<Billing>().await?.plan().await)
-/// }
-/// ```
-///
-/// The container builds a singleton on its first resolution and a transient service on every
-/// resolution.
-///
-/// # Errors
-///
-/// Fails when no service is registered as `T`, when its factory fails or panics, or when the
-/// service depends on itself, such as when its own factory resolves it.
-///
-/// # Panics
-///
-/// Panics outside the application. See [`Context`].
-#[track_caller]
-pub fn resolve<T: ?Sized + Send + Sync + 'static>() -> impl Future<Output = Result<Inject<T>>> + Send {
-    let caller = Location::caller();
-    async move {
-        let context = Context::expect_for("laravel::resolve()", caller);
-        inject(&context).await.map_err(|error| {
-            if context.services().is_registered(TypeId::of::<T>()) {
-                error
-            } else {
-                error.at(caller)
-            }
-        })
-    }
-}
-
-/// A service from the container, as a handler or middleware argument.
-///
-/// `Inject<T>` dereferences to `T`.
-///
-/// ```
-/// use laravel::container::Inject;
-///
-/// pub struct Stripe { key: String }
-/// impl Stripe { async fn charge(&self, cents: u64) {} }
-///
-/// async fn checkout(stripe: Inject<Stripe>) -> &'static str {
-///     stripe.charge(2_000).await;
-///     "Paid"
-/// }
-/// ```
-///
-/// `T` may be a trait object, such as `Inject<dyn CacheStore>`, registered
-/// with [`Registrar::instance_as`], [`Registrar::singleton_as`], or [`Registrar::bind_as`].
-/// Cloning an `Inject` shares the same service and doesn't require `T: Clone`.
-///
-/// When no service is registered as `T`, or building it fails, the request fails with a server
-/// error, and the framework reports the error.
-pub struct Inject<T: ?Sized>(Arc<T>);
-
-impl<T: ?Sized> Deref for Inject<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: ?Sized> Clone for Inject<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-/// Converts the injection into the shared handle, to keep the service in another value's
-/// `Arc<T>` field.
-///
-/// ```
-/// use std::sync::Arc;
-/// use laravel::container::Inject;
-///
-/// pub struct Stripe;
-/// pub struct Checkout { stripe: Arc<Stripe> }
-///
-/// async fn checkout(stripe: Inject<Stripe>) {
-///     let checkout = Checkout { stripe: stripe.into() };
-/// }
-/// ```
-impl<T: ?Sized> From<Inject<T>> for Arc<T> {
-    fn from(service: Inject<T>) -> Self {
-        service.0
-    }
-}
-
-/// Wraps a shared handle as an injection, such as to call a service function or a handler yourself
-/// in a test.
-///
-/// ```
-/// use std::sync::Arc;
-/// use laravel::container::Inject;
-///
-/// pub struct Stripe;
-///
-/// let stripe: Inject<Stripe> = Arc::new(Stripe).into();
-/// ```
-impl<T: ?Sized> From<Arc<T>> for Inject<T> {
-    fn from(service: Arc<T>) -> Self {
-        Self(service)
-    }
-}
-
-impl<T: ?Sized + fmt::Debug> fmt::Debug for Inject<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl<S, T> FromRequestParts<S> for Inject<T>
-where
-    S: Send + Sync,
-    T: ?Sized + Send + Sync + 'static,
-{
-    type Rejection = Error;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
-        let Some(services) = parts.extensions.get::<Services>() else {
-            return Err(unregistered(type_name::<T>(), ""));
-        };
-
-        services.resolve().await.map(Inject).map_err(|error| {
-            match parts.extensions.get::<crate::routing::CurrentRoute>() {
-                Some(route) if !services.is_registered(TypeId::of::<T>()) => error.at(route.location()),
-                _ => error,
-            }
-        })
-    }
-}
-
-pub(crate) async fn inject<T: ?Sized + Send + Sync + 'static>(context: &Context) -> Result<Inject<T>> {
-    context.services().resolve_for(context.build_scope()).await.map(Inject)
-}
-
-#[track_caller]
-pub(crate) fn built<T: ?Sized + Send + Sync + 'static>(helper: &str) -> Inject<T> {
-    let context = Context::expect(helper);
-    let Some(service) = context.services().built() else {
-        panic!(
-            "`{helper}` needs `{}` registered with `app.instance(..)`, since it can't wait for a factory",
-            type_name::<T>()
-        )
-    };
-
-    Inject(service)
-}
-
-pub(crate) fn unregistered(name: &str, needed_by: &str) -> Error {
-    boot_error(format!(
-        "there's no `{name}` service{needed_by}: register it with a `#[singleton]` function, `app.singleton(..)` \
-         or `app.instance(..)` (use `#[singleton(as = ..)]`, `app.singleton_as(..)` or `app.instance_as(..)` for \
-         trait objects)"
-    ))
-}
+pub use self::registrar::{__Registration, __Service};
 
 #[cfg(test)]
 mod tests {
+    use std::any::type_name;
+
     use super::*;
-    use crate::config::Config;
     use crate::foundation::{ServiceProvider, StartupError};
 
     struct Discovered(&'static str);
@@ -445,7 +100,7 @@ mod tests {
                 providers.add(Package);
             })
             .create();
-        assert_eq!(discovered.resolve::<Discovered>().await.0.0, "discovered");
+        assert_eq!(discovered.resolve::<Discovered>().await.0, "discovered");
 
         let replaced = crate::Application::configure()
             .replace_env(crate::config::Env::default())
@@ -453,7 +108,7 @@ mod tests {
                 app.instance(Discovered("application"));
             })
             .create();
-        assert_eq!(replaced.resolve::<Discovered>().await.0.0, "application");
+        assert_eq!(replaced.resolve::<Discovered>().await.0, "application");
     }
 
     struct Contested;
@@ -487,7 +142,9 @@ mod tests {
         struct Conflicting;
         impl ServiceProvider for Conflicting {
             fn register(&self, app: &mut Registrar) {
-                app.discover("conflicting_package").discover("conflicting_package");
+                app.discover("other_package")
+                    .discover("conflicting_package")
+                    .discover("conflicting_package");
             }
         }
         let error = crate::Application::configure()
@@ -505,15 +162,5 @@ mod tests {
                 type_name::<Contested>()
             )])
         );
-    }
-
-    #[test]
-    fn a_crate_may_replace_another_crates_discovered_service() {
-        let mut registrar = Registrar::new(Arc::new(Config::default()));
-        registrar.discover("other_package");
-        registrar.discover_services("conflicting_package");
-
-        assert_eq!(registrar.conflicts.len(), 1, "{:?}", registrar.conflicts);
-        assert!(registrar.conflicts[0].contains("`conflicting_package::first` and `conflicting_package::second`"));
     }
 }

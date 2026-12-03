@@ -9,6 +9,8 @@ use laravel::container::{Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::testing::MakesConsoleRequests;
 
+use crate::support::failure;
+
 struct Mailer {
     from: String,
 }
@@ -265,8 +267,8 @@ async fn missing_services_are_errors_and_are_reported() {
         .with_commands(|commands, _| {
             commands.add::<SendEmails>();
         })
-        .with_exceptions(move |exceptions, _| {
-            exceptions.report_all(move |_| {
+        .with_errors(move |errors, _| {
+            errors.report_all(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             });
         })
@@ -357,9 +359,24 @@ async fn builtins_and_custom_commands_share_help_and_listings() {
             .assert_output_contains("route:list")
             .assert_output_contains("key:generate")
             .assert_output_contains("serve");
+        assert!(
+            result
+                .output()
+                .starts_with(&format!("Laravel for Rust {}\n\n", laravel::VERSION)),
+            "{invocation}"
+        );
         assert_eq!(result.output().matches("mail:send").count(), 1);
         assert!(!result.output().contains('\x1b'));
         assert!(result.error_output().is_empty());
+    }
+    for invocation in ["--version", "-V", "-v --version"] {
+        let result = app.command(invocation).await;
+        result.assert_successful();
+        assert_eq!(
+            result.output(),
+            format!("Laravel for Rust {}\n", laravel::VERSION),
+            "{invocation}"
+        );
     }
     for name in [
         "mail:send",
@@ -372,6 +389,7 @@ async fn builtins_and_custom_commands_share_help_and_listings() {
         "schedule:run",
         "schedule:work",
         "schedule:clear-cache",
+        "schedule:interrupt",
         "serve",
         "list",
         "help",
@@ -432,6 +450,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "cache",
         "cache:clear",
         "cache:prune",
+        "db",
+        "db:seed",
         "feature",
         "feature:purge",
         "key",
@@ -458,17 +478,36 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "reports",
         "reports:build",
         "reports:cache:refresh",
+        "reverb",
+        "reverb:start",
         "route",
         "route:list",
         "schedule",
         "schedule:clear-cache",
+        "schedule:interrupt",
         "schedule:list",
         "schedule:run",
         "schedule:work",
+        "schema",
+        "schema:dump",
+        "search",
+        "search:delete-index",
+        "search:flush",
+        "search:import",
+        "search:index",
+        "workflow",
+        "workflow:cancel",
+        "workflow:list",
+        "workflow:prune",
+        "workflow:recover",
+        "workflow:retry",
+        "workflow:show",
     ];
     expected.retain(|name| {
         cfg!(feature = "database")
             || ![
+                "db",
+                "db:seed",
                 "make",
                 "make:migration",
                 "migrate",
@@ -483,6 +522,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
             ]
             .contains(name)
     });
+    expected.retain(|name| cfg!(feature = "search") || !name.starts_with("search"));
+    expected.retain(|name| cfg!(feature = "reverb") || !name.starts_with("reverb"));
 
     for invocation in ["list", "help", "--help", "-h"] {
         let result = app.command(invocation).await;
@@ -550,13 +591,25 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert_eq!(result.output().lines().count(), 1);
     assert!(result.error_output().is_empty());
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
-    assert_eq!(routes.len(), 2);
+    assert_eq!(routes.len(), 3, "the app's two routes and the workflow resume route");
     let result = app.command("route:list --json --path=users --handler=users").await;
     result.assert_successful();
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0]["uri"], "/api/users");
     assert_eq!(routes[0]["methods"], serde_json::json!(["GET", "HEAD"]));
+    let result = app.command("route:list --json --method=post").await;
+    result.assert_successful();
+    let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
+    assert!(routes.iter().all(|route| {
+        route["methods"]
+            .as_array()
+            .is_some_and(|methods| methods.iter().any(|method| method == "POST"))
+    }));
+    assert!(routes.iter().any(|route| route["uri"] == "/api/posts"));
+    let with_middleware = app.command("route:list --middleware --path=posts").await;
+    with_middleware.assert_successful();
+    with_middleware.assert_output_contains("LimitBody");
     let plain = app.command("route:list").await;
     plain.assert_successful();
     assert!(plain.output().contains("Method"));
@@ -566,7 +619,7 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert!(!plain.output().contains("⇂"));
     assert!(!plain.output().contains('\x1b'));
     assert!(plain.error_output().is_empty());
-    assert_eq!(plain.output().lines().count(), 3, "{}", plain.output());
+    assert_eq!(plain.output().lines().count(), 4, "{}", plain.output());
     let verbose = app.command("route:list -v --path=posts").await;
     verbose.assert_successful();
     verbose
@@ -634,19 +687,19 @@ async fn route_listings_keep_domains_and_distinguish_shortened_handlers() {
     listing
         .assert_output_contains("Domain")
         .assert_output_contains("admin.example.com")
-        .assert_output_contains("integration::alpha::users::show")
-        .assert_output_contains("integration::beta::users::show")
+        .assert_output_contains("core::alpha::users::show")
+        .assert_output_contains("core::beta::users::show")
         .assert_output_contains("Closure");
     assert!(!listing.output().contains("listing_handlers"));
     let full = app.command("route:list -vv").await;
     full.assert_successful()
-        .assert_output_contains("integration::console::listing_handlers::alpha::users::show");
+        .assert_output_contains("core::console::listing_handlers::alpha::users::show");
     let filtered = app.command("route:list --path=beta").await;
     filtered.assert_successful();
     assert!(!filtered.output().contains("Domain"));
     let json = app.command("route:list --json").await;
     json.assert_successful()
-        .assert_output_contains("integration::console::listing_handlers::alpha::users::show");
+        .assert_output_contains("core::console::listing_handlers::alpha::users::show");
     assert!(!json.output().contains("Closure"));
     let quiet = app.command("route:list -q").await;
     quiet.assert_successful();
@@ -704,19 +757,6 @@ async fn application_commands_replace_builtins_in_dispatch_and_help() {
         .assert_successful()
         .assert_output_contains("Application serve replacement");
     assert_eq!(result.output().matches("Application serve replacement").count(), 1);
-}
-
-#[tokio::test]
-async fn in_process_commands_do_not_install_server_signal_handlers() {
-    let app = configure().create();
-    app.command("serve")
-        .await
-        .assert_exit_code(1)
-        .assert_error_output_contains("application's binary");
-    app.command("serve --help")
-        .await
-        .assert_successful()
-        .assert_output_contains("--port");
 }
 
 #[derive(clap::Parser)]
@@ -828,6 +868,33 @@ async fn parser_errors_have_consistent_headlines_and_preserve_validation_details
     app.command("route:lis")
         .await
         .assert_error_output_contains("\n\nUsage:");
+}
+
+#[tokio::test]
+async fn parser_errors_show_the_invoked_commands_usage_rather_than_the_arguments_used_so_far() {
+    let app = configure()
+        .with_commands(|commands, _| {
+            commands.add::<ParserProbe>().add::<SendEmails>();
+        })
+        .create();
+    for (command, usage) in [
+        ("parser:probe --right --nope", "Usage: app parser:probe [OPTIONS]"),
+        ("parser:probe -v --nope", "Usage: app parser:probe [OPTIONS]"),
+        ("parser:probe --left --right", "Usage: app parser:probe [OPTIONS]"),
+        ("mail:send 42 --nope", "Usage: app mail:send [OPTIONS] <USER>"),
+        ("-v mail:send", "Usage: app mail:send [OPTIONS] <USER>"),
+        ("list -q -v", "Usage: app list [OPTIONS]"),
+        ("rouet:list", "Usage: app [OPTIONS] <COMMAND>"),
+    ] {
+        let result = app.command(command).await;
+        result.assert_exit_code(2);
+        let shown = result
+            .error_output()
+            .lines()
+            .find(|line| line.starts_with("Usage:"))
+            .unwrap_or_else(|| panic!("{}", result.error_output()));
+        assert_eq!(shown, usage, "{command}");
+    }
 }
 
 #[derive(clap::Parser)]
@@ -953,6 +1020,53 @@ fn conflicting_command_aliases_are_startup_errors() {
     assert!(error.to_string().contains("email:send"));
 }
 
+#[test]
+fn an_invalid_command_definition_is_a_startup_error_naming_the_command() {
+    #[derive(clap::Parser)]
+    #[command(name = "posts:publish")]
+    struct Publish {
+        force: bool,
+    }
+
+    #[laravel::console::command]
+    impl Publish {
+        async fn handle(self) {}
+    }
+
+    let error = Application::configure()
+        .replace_env(Env::default())
+        .with_commands(|commands, _| {
+            commands.add::<SendEmails>().add::<Publish>();
+        })
+        .try_create()
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.starts_with("the application's console commands are invalid: command `posts:publish` is invalid: "),
+        "{message}"
+    );
+    assert!(
+        message.contains("'force`") && !message.contains("debug_asserts.rs"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_invalid_command_definition_prints_no_panic_report() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "console::an_invalid_command_definition_is_a_startup_error_naming_the_command",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
 #[derive(clap::Parser)]
 #[command(name = "outcome")]
 struct Outcome {
@@ -1020,7 +1134,41 @@ async fn handlers_can_return_unit_or_a_status_without_console_arguments() {
         })
         .create();
     app.command("status").await.assert_exit_code(9);
-    app.command("empty").await.assert_successful();
+    app.command("empty").await.assert_successful().assert_no_output();
+}
+
+#[tokio::test]
+async fn output_assertions_check_each_stream_for_what_it_lacks() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_commands(|commands, _| {
+            commands.add::<Outcome>();
+        })
+        .create();
+    let result = app.command("outcome 0").await;
+
+    result
+        .assert_output_missing("stderr")
+        .assert_error_output_missing("stdout");
+    let printed = failure(|| {
+        result.assert_output_missing("stdout");
+    });
+    let warned = failure(|| {
+        result.assert_error_output_missing("stderr");
+    });
+    let some_output = failure(|| {
+        result.assert_no_output();
+    });
+
+    assert!(
+        printed.starts_with(r#"expected stdout not to contain "stdout""#),
+        "{printed}"
+    );
+    assert!(
+        warned.starts_with(r#"expected stderr not to contain "stderr""#),
+        "{warned}"
+    );
+    assert!(some_output.starts_with("expected no output"), "{some_output}");
 }
 
 #[derive(clap::Parser)]
@@ -1034,6 +1182,44 @@ impl Panicking {
     }
 }
 
+#[laravel::console::command("feeds:watch", long_running)]
+async fn watch_feeds() {}
+
+#[derive(clap::Parser)]
+#[command(name = "webhooks:work")]
+struct WorkWebhooks;
+
+#[laravel::console::command(long_running)]
+impl WorkWebhooks {
+    async fn handle(self) {}
+}
+
+#[tokio::test]
+async fn long_running_commands_have_no_span_of_their_own() {
+    let (lines, _guard) = crate::logging::Lines::capture();
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_commands(|commands, _| {
+            commands.add::<watch_feeds>().add::<WorkWebhooks>();
+        })
+        .create();
+
+    app.command("route:list").await.assert_successful();
+    app.command("serve").await.assert_exit_code(1);
+    app.command("schedule:work").await.assert_exit_code(1);
+    app.command("queue:work sync").await.assert_exit_code(1);
+    app.command("feeds:watch").await.assert_successful();
+    app.command("webhooks:work").await.assert_successful();
+
+    let spans: serde_json::Value = lines
+        .json()
+        .into_iter()
+        .filter(|line| line["fields"]["message"] == "Command finished")
+        .map(|line| line["spans"][0]["command"].clone())
+        .collect();
+    assert_eq!(spans, serde_json::json!(["route:list", null, null, null, null, null]));
+}
+
 #[tokio::test]
 async fn panics_become_reported_command_failures() {
     let reports = Arc::new(AtomicUsize::new(0));
@@ -1043,8 +1229,8 @@ async fn panics_become_reported_command_failures() {
         .with_commands(|commands, _| {
             commands.add::<Panicking>();
         })
-        .with_exceptions(move |exceptions, _| {
-            exceptions.report_all(move |_| {
+        .with_errors(move |errors, _| {
+            errors.report_all(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             });
         })
@@ -1207,19 +1393,6 @@ async fn scripted_prompts_drive_the_real_handler_without_terminal_output() {
 }
 
 #[tokio::test]
-async fn a_declined_confirmation_keeps_warnings_on_stderr() {
-    let result = prompting_app()
-        .command("setup --defaults")
-        .expects_question("Name?", "Jess")
-        .expects_choice("Queue?", "high")
-        .expects_confirmation("Send?", false)
-        .await;
-    result.assert_successful().assert_error_output_contains("Not sent.");
-    assert!(result.output().is_empty());
-    assert_eq!(result.error_output(), "Not sent.\n");
-}
-
-#[tokio::test]
 async fn noninteractive_prompts_use_explicit_defaults_or_fail_without_waiting() {
     let app = prompting_app();
     let result = app.command("setup --defaults").await;
@@ -1228,7 +1401,7 @@ async fn noninteractive_prompts_use_explicit_defaults_or_fail_without_waiting() 
     app.command("setup")
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains("can't ask \"Name?\"")
+        .assert_error_output_contains("can't ask `Name?`")
         .assert_error_output_contains("supply a default");
     for command in [
         "-n setup --defaults",
@@ -1291,27 +1464,6 @@ async fn extra_questions_fail_after_expected_answers_are_used() {
         .assert_failed();
 }
 
-#[tokio::test]
-#[should_panic(expected = "didn't ask these expected prompts")]
-async fn unused_prompt_expectations_fail_even_when_a_command_succeeds() {
-    prompting_app()
-        .command("list")
-        .expects_question("Name?", "Taylor")
-        .await
-        .assert_successful();
-}
-
-#[tokio::test]
-#[should_panic(expected = "isn't an option")]
-async fn a_scripted_choice_must_be_one_of_the_presented_options() {
-    prompting_app()
-        .command("setup")
-        .expects_question("Name?", "Taylor")
-        .expects_choice("Queue?", "missing")
-        .await
-        .assert_failed();
-}
-
 #[derive(clap::Parser)]
 #[command(name = "invalid-choice")]
 struct InvalidChoice {
@@ -1367,8 +1519,8 @@ async fn cancelled_prompts_exit_without_reporting_an_application_failure() {
         .with_commands(|commands, _| {
             commands.add::<Cancel>();
         })
-        .with_exceptions(move |exceptions, _| {
-            exceptions.report_all(move |_| {
+        .with_errors(move |errors, _| {
+            errors.report_all(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             });
         })

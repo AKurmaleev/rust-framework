@@ -1,17 +1,108 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use laravel::Application;
 use laravel::config::Env;
 use laravel::http::Json;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel::validation::{Field, Rule, RuleError, Rules, Valid, Validate, ValidationRule};
+use laravel::validation::{Rule, Rules, Valid, Validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::validation::errors;
+
+#[tokio::test]
+async fn borrowed_rule_operands_keep_their_json_types_and_snapshot_the_input() {
+    let mut roles = vec!["editor".to_owned(), "reviewer".to_owned()];
+    let ids = vec![7_i64, 19];
+    let mut values = vec![json!({"team": 7}), json!(null), json!(1.0)];
+    let rules = Rules::new()
+        .field("roles", [Rule::contains(&roles)])
+        .field("ids", [Rule::contains(&ids)])
+        .field("values", [Rule::contains(&values)])
+        .field("forbidden", [Rule::doesnt_contain(&values)]);
+
+    roles[0] = "owner".to_owned();
+    values[0] = json!({"team": 99});
+
+    let valid = json!({
+        "roles": ["reviewer", "editor"], "ids": [19, 7],
+        "values": [1.0, null, {"team": 7}], "forbidden": [1, {"team": 99}]
+    });
+    assert_eq!(errors(&rules, &valid).await, json!({}));
+
+    let invalid = json!({
+        "roles": ["owner", "reviewer"], "ids": ["7", 19],
+        "values": [1, null, {"team": 99}], "forbidden": [{"team": 7}]
+    });
+    assert_eq!(
+        errors(&rules, &invalid).await,
+        json!({
+            "roles": ["The roles field is missing a required value."],
+            "ids": ["The ids field is missing a required value."],
+            "values": ["The values field is missing a required value."],
+            "forbidden": ["The forbidden field must not contain any of the following: array, empty, 1."]
+        })
+    );
+}
+
+#[tokio::test]
+async fn every_conditional_constructor_accepts_borrowed_operands() {
+    let delivery = "ship".to_owned();
+    let cases = [
+        (Rule::required_if("delivery", &delivery), json!({}), false),
+        (
+            Rule::prohibited_if("delivery", &delivery),
+            json!({"value": "yes"}),
+            false,
+        ),
+        (Rule::accepted_if("delivery", &delivery), json!({"value": "no"}), false),
+        (Rule::declined_if("delivery", &delivery), json!({"value": "yes"}), false),
+        (Rule::present_if("delivery", &delivery), json!({}), false),
+        (Rule::missing_if("delivery", &delivery), json!({"value": null}), false),
+        (Rule::required_unless("delivery", &delivery), json!({}), true),
+        (
+            Rule::prohibited_unless("delivery", &delivery),
+            json!({"value": "yes"}),
+            true,
+        ),
+        (Rule::present_unless("delivery", &delivery), json!({}), true),
+        (
+            Rule::missing_unless("delivery", &delivery),
+            json!({"value": null}),
+            true,
+        ),
+    ];
+
+    for (rule, mut input, matches) in cases {
+        let rules = Rules::new().field("value", [rule]);
+        input["delivery"] = json!("ship");
+        assert_eq!(errors(&rules, &input).await == json!({}), matches, "{rules:?}: {input}");
+        input["delivery"] = json!("pickup");
+        assert_eq!(
+            errors(&rules, &input).await == json!({}),
+            !matches,
+            "{rules:?}: {input}"
+        );
+    }
+
+    let count = 2_i64;
+    let enabled = true;
+    #[expect(
+        clippy::needless_borrows_for_generic_args,
+        reason = "verify borrowed numeric and boolean operands retain their JSON types"
+    )]
+    let rules = Rules::new()
+        .field("address", [Rule::required_if("count", &count)])
+        .field("consent", [Rule::accepted_if("enabled", &enabled)]);
+    assert_eq!(
+        errors(&rules, &json!({"count": "2", "enabled": "on"})).await,
+        json!({
+            "address": ["The address field is required when count is 2."],
+            "consent": ["The consent field must be accepted when enabled is on."]
+        })
+    );
+}
 
 #[tokio::test]
 async fn membership_matches_classic_with_explicit_strict_contains_differences() {
@@ -27,7 +118,7 @@ async fn membership_matches_classic_with_explicit_strict_contains_differences() 
         if fixture["nullable"] == true {
             rules = rules.nullable("value");
         }
-        let expected = fixture.get("omega_errors").unwrap_or(&fixture["errors"]);
+        let expected = fixture.get("expected_errors").unwrap_or(&fixture["errors"]);
         assert_eq!(errors(&rules, &fixture["input"]).await, *expected, "{fixture}");
     }
 }
@@ -38,13 +129,13 @@ struct Roles {
     #[serde(alias = "permissions")]
     #[validate(
         required,
-        min_items = 2,
-        max_items = 3,
+        min_items(2),
+        max_items(3),
         contains("editor", "reviewer"),
         doesnt_contain("admin", "root"),
-        distinct,
+        distinct.message("Choose a different name for each role."),
         label = "roles",
-        each(required, max_length = 10, label = "role")
+        each(required, max_length(10)).label("role")
     )]
     roles: Vec<String>,
 }
@@ -62,14 +153,10 @@ struct Codes {
 struct Group {
     #[serde(alias = "permissions")]
     #[validate(
-        contains("editor"),
-        doesnt_contain("admin"),
+        contains("editor").message("Group :position needs an editor in its :attribute."),
+        doesnt_contain("admin").message("Group :position cannot include :values."),
         label = "roles",
-        messages(
-            contains = "Group :position needs an editor in its :attribute.",
-            doesnt_contain = "Group :position cannot include :values."
-        ),
-        each(required, label = "role")
+        each(required).label("role")
     )]
     roles: Vec<Option<String>>,
 }
@@ -92,13 +179,11 @@ struct Mixed {
 #[validate(anyone)]
 struct Buckets {
     #[validate(each(
-        min_items = 1,
-        max_items = 2,
-        contains("editor"),
+        min_items(1),
+        max_items(2),
+        contains("editor").message("Bucket :position needs an editor."),
         doesnt_contain("admin"),
-        label = "bucket",
-        messages(contains = "Bucket :position needs an editor.")
-    ))]
+    ).label("bucket"))]
     buckets: Vec<Vec<String>>,
 }
 
@@ -139,7 +224,7 @@ async fn membership_composes_with_counts_distinct_and_entry_rules_in_json_and_sp
                 "The roles field must not have more than 3 items.",
                 "The roles field is missing a required value.",
                 "The roles field must not contain any of the following: admin, root.",
-                "The roles field has a duplicate value."
+                "Choose a different name for each role."
             ],
             "permissions.3": ["The role field must not be greater than 10 characters."]
         }}));
@@ -158,22 +243,33 @@ async fn membership_composes_with_counts_distinct_and_entry_rules_in_json_and_sp
 }
 
 #[tokio::test]
-async fn rules_compare_submitted_values_before_numeric_decoding_or_recovery() {
+async fn typed_collection_membership_matches_decoded_numeric_values_while_untyped_values_stay_raw() {
     let app = app();
     app.post("/api/codes")
         .json(json!({"codes": [1], "options": {"selected": 1}}))
         .await
         .assert_ok();
     app.post("/api/codes")
-        .json(json!({"codes": [1, "2"], "options": null}))
+        .json(json!({"codes": ["1", "03"], "options": {"selected": "+1"}}))
         .await
         .assert_ok()
-        .assert_json(json!({"codes": [1, 2], "options": null}));
+        .assert_json(json!({"codes": [1, 3], "options": {"selected": 1}}));
+    for forbidden in [json!([1, "2"]), json!([1, "02"]), json!([1, "+2"])] {
+        app.post("/api/codes")
+            .json(json!({"codes": forbidden, "options": null}))
+            .await
+            .assert_status(422)
+            .assert_json(json!({"errors": {
+                "codes": ["The codes field must not contain any of the following: 2."]
+            }}));
+    }
     app.post("/api/codes")
         .form([("codes[7]", "1"), ("codes[42]", "2")])
         .await
         .assert_status(422)
-        .assert_json(json!({"errors": {"codes": ["The codes field is missing a required value."]}}));
+        .assert_json(json!({"errors": {
+            "codes": ["The codes field must not contain any of the following: 2."]
+        }}));
     app.post("/api/codes")
         .json(json!({"codes": ["invalid", 2], "options": {"one": "1", "two": 2}}))
         .await
@@ -181,7 +277,7 @@ async fn rules_compare_submitted_values_before_numeric_decoding_or_recovery() {
         .assert_json(json!({"errors": {
             "codes": ["The codes field is missing a required value.", "The codes field must not contain any of the following: 2."],
             "codes.0": ["The codes.0 field must be an integer."],
-            "options": ["The options field is missing a required value.", "The options field must not contain any of the following: 2."]
+            "options": ["The options field must not contain any of the following: 2."]
         }}));
     app.post("/api/mixed")
         .json(json!({"values": ["editor", 1, -2, true, null, {"id": 7}]}))
@@ -303,35 +399,4 @@ async fn strict_json_membership_compares_whole_values_and_ignores_object_key_ord
             "The value field must not contain any of the following: array, empty."
         ]})
     );
-}
-
-struct Probe(Arc<AtomicUsize>);
-
-impl ValidationRule for Probe {
-    async fn validate(&self, _: &Field<'_>) -> Result<(), RuleError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn bail_stops_later_rules_and_children_after_membership_failures() {
-    for rule in [Rule::contains(["editor"]), Rule::doesnt_contain(["admin"])] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe = || Rule::custom(Probe(calls.clone()));
-        let rules = Rules::new()
-            .field("value", [rule.clone(), probe(), Rule::bail()])
-            .each_value("value", [probe()])
-            .field("other", [probe()]);
-        assert_ne!(
-            errors(&rules, &json!({"value": ["admin"], "other": "valid"})).await,
-            json!({})
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let rules = Rules::new()
-            .field("value", [rule, probe()])
-            .each_value("value", [probe()]);
-        assert_ne!(errors(&rules, &json!({"value": ["admin"]})).await, json!({}));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-    }
 }

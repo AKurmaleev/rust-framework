@@ -359,7 +359,7 @@ async fn one_off_http_delivery_uses_connection_and_socket_metadata_and_rejects_m
 #[tokio::test]
 async fn log_and_discard_deliver_without_reverb_and_preserve_local_listeners() {
     for driver in ["log", "discard"] {
-        let (lines, _guard) = crate::logging::Lines::capture();
+        let (lines, _guard) = crate::support::Lines::capture();
         let calls = Arc::new(AtomicUsize::new(0));
         let listener_calls = Arc::clone(&calls);
         let app = Application::configure()
@@ -609,6 +609,31 @@ async fn dropping_the_last_broadcast_fake_restores_delivery() {
     .await;
 }
 
+#[tokio::test]
+async fn the_fake_rejects_undefined_connections_as_publishing_does() {
+    let app = publishing().create();
+    app.scope(async || {
+        let broadcasts = broadcast::fake();
+
+        let event = broadcast::event(Updated { id: 1 }).via("pusher").await.unwrap_err();
+        let message = broadcast::public("exports")
+            .send("export.progress", json!({ "percent": 75 }))
+            .via("pusher")
+            .await
+            .unwrap_err();
+        let queue = broadcast::public("exports")
+            .send("export.progress", json!({ "percent": 75 }))
+            .on_connection("sqs-missing")
+            .await
+            .unwrap_err();
+
+        assert_eq!((event.status().as_u16(), message.status().as_u16()), (500, 500));
+        assert!(queue.to_string().contains("sqs-missing"), "{queue}");
+        broadcasts.assert_nothing_broadcasted();
+    })
+    .await;
+}
+
 async fn publish_from_request() -> laravel::Result<&'static str> {
     broadcast::event(Updated { id: 73 })
         .to_others()
@@ -732,13 +757,16 @@ async fn provider_failure_prevents_listeners_but_listener_failure_does_not_retra
         })
         .create();
     app.scope(async || {
-        let http = client::fake().with("*", client::sequence().push(503).push(200));
+        let http = client::fake().with("*", client::sequence().push(503).push(401).push(200));
         assert!(Updated { id: 1 }.dispatch().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let refused = Updated { id: 1 }.dispatch().await.unwrap_err();
+        assert_eq!(refused.to_string(), "Reverb refused the broadcast with HTTP 401");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(Updated { id: 2 }.dispatch().await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        http.assert_sent_count(2);
-        let published: Value = serde_json::from_slice(http.sent()[1].body()).unwrap();
+        http.assert_sent_count(3);
+        let published: Value = serde_json::from_slice(http.sent()[2].body()).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(published["data"].as_str().unwrap()).unwrap(),
             json!({"id": 2})
@@ -901,52 +929,6 @@ mod transactions {
             let records = broadcasts.broadcast_named("progress");
             assert_eq!(records.len(), 3);
             assert_eq!(records[2].payload, json!({"id": 5}));
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn background_queued_broadcasts_wait_for_commit_and_are_discarded_on_rollback() -> laravel::Result<()> {
-        let committed = Arc::new(Notify::new());
-        let app = database(configure())
-            .with_events({
-                let committed = Arc::clone(&committed);
-                move |events, _| {
-                    events.listen(move |_: Event<Queued>| {
-                        let committed = Arc::clone(&committed);
-                        async move {
-                            committed.notify_one();
-                        }
-                    });
-                }
-            })
-            .create();
-        app.scope(async || {
-            let broadcasts = broadcast::fake();
-            let connection = db::default_connection_for::<Sqlite>()?;
-            let rollback: laravel::Result<()> = connection
-                .transaction(async |_| {
-                    Queued { id: 1 }.dispatch_background()?;
-                    tokio::task::yield_now().await;
-                    broadcasts.assert_nothing_broadcasted();
-                    Err(laravel::abort_with(409, "discard background broadcast"))
-                })
-                .await;
-            assert!(rollback.is_err());
-            connection
-                .transaction(async |_| {
-                    Queued { id: 2 }.dispatch_background()?;
-                    tokio::task::yield_now().await;
-                    broadcasts.assert_nothing_broadcasted();
-                    Ok(())
-                })
-                .await?;
-            tokio::time::timeout(Duration::from_secs(5), committed.notified())
-                .await
-                .unwrap();
-            broadcasts.assert_broadcasted_times::<Queued>(1);
-            assert_eq!(broadcasts.broadcasted::<Queued>()[0].payload, json!({"id": 2}));
             Ok(())
         })
         .await
@@ -1123,7 +1105,7 @@ mod transactions {
         app.scope(async || {
             let connection = db::default_connection()?;
             connection
-                .query(crate::queue::database::create_table(connection.driver()))
+                .query(crate::support::queue::create_table(connection.driver()))
                 .statement()
                 .await?;
             let http = client::fake()

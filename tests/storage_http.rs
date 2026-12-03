@@ -9,6 +9,13 @@ use laravel::routing::Params;
 use laravel::storage;
 use laravel::testing::MakesHttpRequests;
 
+#[derive(serde::Deserialize, laravel::validation::Validate)]
+#[validate(anyone)]
+struct Avatar {
+    #[validate(required)]
+    avatar: laravel::http::UploadedFile,
+}
+
 fn app(root: &std::path::Path) -> Application {
     let root = root.to_owned();
     Application::configure()
@@ -34,10 +41,18 @@ fn app(root: &std::path::Path) -> Application {
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.post("/avatar", |request: Request| async move {
-                    let avatar = request.file("avatar").unwrap();
+                    let avatar = request.validate::<Avatar>().await?.avatar;
                     let generated = avatar.store("avatars").disk("public").await?;
                     avatar.store_as("avatars", "chosen.png").disk("public").await?;
                     Ok::<_, laravel::Error>(generated)
+                });
+                route.post("/avatar/outside", |request: Request| async move {
+                    let avatar = request.validate::<Avatar>().await.unwrap().avatar;
+                    let line = line!() + 1;
+                    let error = avatar.store("../outside").disk("public").await.unwrap_err();
+                    let location = error.location().map(|location| (location.file(), location.line()));
+                    assert_eq!(location, Some((file!(), line)));
+                    "checked"
                 });
                 route.get("/download", || async {
                     storage::disk("local")?
@@ -184,7 +199,7 @@ async fn mounts_serve_public_files_and_protect_nested_private_files() {
         .assert_ok()
         .assert_header("cache-control", "private, no-store")
         .assert_see("private contents");
-    app.get(&private.replace("invoice.txt", "other.txt"))
+    app.get(private.replace("invoice.txt", "other.txt"))
         .await
         .assert_not_found();
     app.travel(Duration::from_secs(61));
@@ -245,7 +260,7 @@ async fn signed_uploads_are_operation_bound_and_persist_before_success() {
         .json(serde_json::json!({"bad": true}))
         .await
         .assert_not_found();
-    app.put(&upload.url.replace("operation=upload", "operation=download"))
+    app.put(upload.url.replace("operation=upload", "operation=download"))
         .json(serde_json::json!({"bad": true}))
         .await
         .assert_not_found();
@@ -387,6 +402,13 @@ async fn read_through_ranges_still_promote_the_complete_file() {
             .unwrap();
     })
     .await;
+    let head = app.request(laravel::http::Method::HEAD, "/file").await;
+    head.assert_ok().assert_header("content-length", "10");
+    assert_eq!(head.text(), "");
+    app.scope(async || {
+        assert!(storage::disk("primary").unwrap().missing("file.txt").await.unwrap());
+    })
+    .await;
     for _ in 0..2 {
         let response = app.get("/file").header("range", "bytes=4-6").await;
         response
@@ -423,6 +445,12 @@ async fn uploaded_files_are_persisted_after_request_cleanup() {
         assert_eq!(disk.get("avatars/chosen.png").await.unwrap().as_ref(), png);
     })
     .await;
+
+    app.post("/avatar/outside")
+        .attach("avatar", Attachment::from_data(png.to_vec(), "avatar.png"))
+        .await
+        .assert_ok()
+        .assert_see("checked");
 }
 
 #[tokio::test]

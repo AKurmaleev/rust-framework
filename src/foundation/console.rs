@@ -1,49 +1,46 @@
+use crate::console::ConsoleInternals as _;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use super::{Application, LoggingError};
+use super::connections::LimitedListener;
+use super::{Application, LoggingError, shutdown_signal};
 use crate::config::dotenv;
-use crate::console::Console;
 use crate::console::markup::clean;
-use crate::context::{App, Context};
-use crate::exceptions::panic;
+use crate::console::{CommandsInternals as _, Console};
+use crate::context::{App, Context, Internals};
+use crate::error::ErrorInternals as _;
+use crate::errors::panic;
+use axum::serve::ListenerExt as _;
 use futures_util::{FutureExt, future::FusedFuture};
 
 impl Application {
-    /// Run the console command given on the command line, serving the
-    /// application by default. Along with the commands that the application
-    /// and its providers register, these are built in:
+    /// Run the console command given on the command line, or serve the application when there's
+    /// no command.
     ///
-    /// - `serve [--host=..] [--port=..]`: serve the application on the `server`
-    ///   section's host and port, or the ones given.
-    /// - `route:list [--json] [--handler=..] [--path=..] [-v]`: list the routes.
-    /// - `key:generate [--show] [--force]`: set `APP_KEY` in `.env`.
-    /// - `list`: list every command.
-    ///
-    /// Commands run in the app's own binary, so they see its routes:
+    /// Besides the commands that the application and its providers register, the framework's own
+    /// commands are built in, such as `serve`, `route:list`, and `key:generate`. The `list` command
+    /// shows them all. Commands run in the application's own binary, so they see its routes, as in
     /// `cargo run -- route:list`.
     ///
-    /// It starts its own async runtime, so call it from a synchronous `main`,
-    /// outside any runtime. Inside a runtime, `run` fails with exit status `1`.
-    /// Use [`serve`](Self::serve) there instead.
+    /// `run` starts its own async runtime, so call it from a synchronous `main`, outside any
+    /// runtime. Inside a runtime, `run` fails with exit status `1`, so use [`serve`](Self::serve)
+    /// there instead.
     ///
-    /// It loads `.env` into the process's environment first, for libraries
-    /// that read it directly, so call it from `main` before starting threads
-    /// of your own.
+    /// `run` first loads `.env` into the process's environment, for libraries that read the
+    /// environment directly. Call it from `main` before you start threads of your own.
     ///
-    /// It also installs the application's [logger](Self::init_logging). When
-    /// a log channel can't be written, such as a `daily` channel whose
-    /// directory isn't writable, `run` stops with exit status `1` rather than
-    /// run without logs. If a `tracing` subscriber was installed before `run`, `run` keeps it.
+    /// `run` also installs the application's [logger](Self::init_logging). If a log channel can't
+    /// be written, such as a `daily` channel whose directory isn't writable, `run` stops with exit
+    /// status `1` rather than run without logs. If a `tracing` subscriber was installed before
+    /// `run`, `run` keeps that subscriber.
     ///
-    /// Once a command finishes, admitted [background work](crate::task::background)
-    /// gets up to the `server` section's `shutdown_timeout` to finish before
-    /// the process exits. `run` cuts the work off at that deadline, or on Ctrl+C
-    /// or `SIGTERM`. The command's exit code is kept either way. The process
-    /// exits without waiting for blocking work still running a second after that.
-    #[must_use]
+    /// Once a command finishes, admitted [background work](crate::task::background) gets up to the
+    /// `server` section's `shutdown_timeout` to finish before the process exits. `run` cuts the
+    /// work off at that deadline, or on Ctrl+C or `SIGTERM`, and keeps the command's exit code
+    /// either way. A second after that, the process exits without waiting for blocking work that's
+    /// still running.
     pub fn run(self) -> ExitCode {
         let mut arguments = std::env::args_os();
         let program = arguments.next().unwrap_or_else(|| OsString::from("app"));
@@ -70,7 +67,8 @@ impl Application {
             Err(LoggingError::AlreadyInstalled) => None,
             Err(error) => {
                 let error: &(dyn std::error::Error + 'static) = &error;
-                Console::terminal().error(chain(std::iter::successors(Some(error), |cause| cause.source())));
+                let causes = std::iter::successors(Some(error), |cause| cause.source());
+                Console::terminal().error(clean(&crate::error::join_causes(causes)));
                 return ExitCode::FAILURE;
             }
         };
@@ -118,25 +116,42 @@ impl Application {
                 let result = panic::catch(async {
                     self.boot().await?;
                     default_to_serve(&mut arguments);
-                    let code = self.shared.commands.run(self, program, arguments, console).await?;
+                    let _ = context.local::<CommandApplication>().0.set(self.clone());
+                    let _ = context.local::<crate::console::Invoker>().0.set(self.invoke());
+                    let code = self
+                        .shared
+                        .part::<crate::console::Commands>()
+                        .run(program, arguments, console)
+                        .await?;
                     console.ensure_written()?;
                     Ok(code)
                 })
                 .await;
 
-                let span = context.command_span().entered();
+                let span = crate::console::command_span(&context).entered();
                 let code = match result {
-                    Ok(code) => code,
-                    Err(error) => self.command_failed(&error, console),
+                    Ok(code) => {
+                        if code != 0 {
+                            crate::foundation::telemetry::fail(
+                                &span,
+                                &crate::foundation::telemetry::Summary::exit_code(i64::from(code)),
+                            );
+                        }
+                        code
+                    }
+                    Err(error) => {
+                        let code = self.command_failed(&error, console);
+                        if code != 0 {
+                            crate::foundation::telemetry::fail(&span, &error);
+                        }
+                        code
+                    }
                 };
                 span.record("process.exit.code", i64::from(code));
-                if code != 0 {
-                    span.record("otel.status_code", "error");
-                }
                 tracing::debug!(
-                    target: super::logging::COMMAND_TARGET,
+                    target: super::telemetry::COMMAND_TARGET,
                     exit_code = code,
-                    duration_ms = crate::foundation::logging::duration_ms(started.elapsed()),
+                    duration_ms = crate::foundation::telemetry::duration_ms(started.elapsed()),
                     "Command finished",
                 );
 
@@ -158,23 +173,22 @@ impl Application {
             return 141;
         }
 
-        self.shared.exceptions.report_for_console(error);
-        console.error(chain(error.chain()));
+        self.shared.reporter.report_for_console(error);
+        console.error(clean(&format!("{error:#}")));
         1
     }
 
-    /// Boot the application, then serve it until Ctrl+C or `SIGTERM` tells it
-    /// to stop. Process managers and containers send `SIGTERM`.
+    /// Boot the application, then serve it until Ctrl+C or `SIGTERM` tells it to stop.
     ///
-    /// Stopping is graceful. The server stops accepting connections, and
-    /// requests in progress get up to the `server` section's
-    /// `shutdown_timeout` to finish, so a deploy doesn't cut them off.
-    /// The server cuts off requests still running after that with a `503`,
-    /// even if the runtime goes on running other work.
+    /// Process managers and containers stop the application with `SIGTERM`. Stopping is graceful.
+    /// The server stops accepting connections, and requests in progress get up to the `server`
+    /// section's `shutdown_timeout` to finish, so a deploy doesn't cut them off. After that, the
+    /// server answers requests that are still running with a `503`, even if the runtime keeps
+    /// running other work.
     ///
     /// # Errors
     ///
-    /// Fails when the application fails to boot, or when the address can't be bound.
+    /// Returns an error when the application fails to boot, or when the server can't bind its address.
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
         self.serve_with_output(address, &mut Console::terminal()).await
     }
@@ -189,7 +203,7 @@ impl Application {
             self.check_auth_pages().map_err(std::io::Error::other)?;
             self.boot()
                 .await
-                .map_err(|error| std::io::Error::other(error.for_boot("the application failed to boot".to_owned())))?;
+                .map_err(|error| std::io::Error::other(error.for_boot("the application failed to boot")))?;
 
             let listener = tokio::net::TcpListener::bind(address).await?;
             self.serve_on(listener, console, shutdown_signal()).await
@@ -207,12 +221,18 @@ impl Application {
     ) -> std::io::Result<()> {
         let address = listener.local_addr()?;
         let grace = self.config().server.shutdown_timeout;
+        let max_connections = self.config().server.max_connections;
         let shared = Arc::clone(&self.shared);
-        let ticks = crate::task::ticks::start(&self.shared);
+        crate::task::ticks::start(
+            &Context::new(Arc::clone(&self.shared), None),
+            crate::foundation::Host::Server,
+        );
 
         console.info(format!("Server running at `http://{address}`. Press Ctrl+C to stop."));
 
         let (stopping, stopped) = tokio::sync::oneshot::channel();
+        // axum gives any `TapIo` listener `ConnectInfo<SocketAddr>`, which our own listener can't implement...
+        let listener = LimitedListener::new(listener, max_connections).tap_io(|_| ());
         let server = axum::serve(
             listener,
             self.router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -225,7 +245,7 @@ impl Application {
 
         let deadline = async {
             if stopped.await.is_ok() {
-                console.info(format!("Stopping. Waiting up to {grace:?} for requests in progress."));
+                console.info(format!("Stopping. Waiting up to {grace} for the work in progress."));
                 tokio::time::sleep(*grace).await;
             } else {
                 std::future::pending::<()>().await;
@@ -239,12 +259,12 @@ impl Application {
                 if result.is_err() { self.shared.shutdown.cut_off(); }
                 // Background work and ticks in progress may buffer what the shutdown ticks flush...
                 self.shared.shutdown.background_finished().await;
-                ticks.finish(&self.shared).await;
+                self.shared.part::<crate::task::ticks::Ticking>().finish(&self.shared).await;
                 close_database(&self.shared).await;
                 result
             } => result,
             () = deadline => {
-                console.warn(format!("Stopped with work still in progress after {grace:?}."));
+                console.warn(format!("Stopped with work still in progress after {grace}."));
 
                 // Connections outlive the server future, so cut off requests before allowing connections to close...
                 self.shared.shutdown.cut_off();
@@ -277,26 +297,35 @@ fn close_database(shared: &App) -> impl Future<Output = ()> + Send + use<> {
     }
 }
 
-async fn finish(shared: &App, interrupted: impl Future<Output = ()>) {
+async fn finish(shared: &Arc<App>, interrupted: impl Future<Output = ()>) {
     if shared.shutdown.is_stopping() {
         return;
     }
     shared.shutdown.begin();
 
-    let grace = *shared.config.server.shutdown_timeout;
-    let mut deadline = tokio::time::Instant::now() + grace;
+    let grace = shared.config.server.shutdown_timeout;
+    let mut deadline = tokio::time::Instant::now() + *grace;
     let finished = tokio::select! {
         biased;
         () = shared.shutdown.background_finished() => true,
         () = tokio::time::sleep_until(deadline) => {
-            tracing::warn!(target: super::logging::COMMAND_TARGET, "Cutting off background work still in progress after {grace:?}");
+            tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Cutting off background work still in progress after {grace}");
             false
         }
         () = interrupted => {
-            tracing::warn!(target: super::logging::COMMAND_TARGET, "Interrupted: cutting off background work still in progress");
+            tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Interrupted: cutting off background work still in progress");
             false
         }
     };
+
+    // A worker's or command's shutdown ticks flush what its jobs and background work buffered...
+    let finished = finished
+        && tokio::time::timeout_at(deadline, shared.part::<crate::task::ticks::Ticking>().finish(shared))
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(target: super::telemetry::COMMAND_TARGET, "Cutting off shutdown ticks still running after {grace}");
+            })
+            .is_ok();
 
     // Cut-off work ends at its next poll, so let it release connections before the pools close...
     if !finished {
@@ -315,65 +344,15 @@ fn default_to_serve(arguments: &mut Vec<OsString>) {
         .iter()
         .position(|argument| !crate::console::is_global_option(argument));
     if input.is_none_or(|index| {
-        arguments[index]
-            .to_str()
-            .is_some_and(|argument| argument.starts_with('-') && !matches!(argument, "-h" | "--help"))
+        arguments[index].to_str().is_some_and(|argument| {
+            argument.starts_with('-') && !matches!(argument, "-h" | "--help" | "-V" | "--version")
+        })
     }) {
         arguments.insert(input.unwrap_or(arguments.len()), OsString::from("serve"));
     }
 }
 
 const CLOSING: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Wait for Ctrl+C, or for `SIGTERM` on platforms with signals.
-pub async fn shutdown_signal() {
-    #[cfg(unix)]
-    let interrupt = async {
-        if let Ok(interrupt) = crate::console::signals::Listener::new(crate::console::Signal::Interrupt) {
-            let _ = interrupt.receive().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let interrupt = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match crate::console::signals::Listener::new(crate::console::Signal::Terminate) {
-            Ok(terminate) => {
-                let _ = terminate.receive().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
-    }
-}
-
-/// The error and its causes, joined with `: `. A cause that ends the message already, as a
-/// wrapper that repeats its source's text does, is printed once.
-fn chain<'a>(causes: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>) -> String {
-    let mut message = String::new();
-    for cause in causes {
-        let cause = cause.to_string();
-        if message.ends_with(&cause) {
-            continue;
-        }
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&cause);
-    }
-    clean(&message)
-}
 
 #[cfg(test)]
 mod tests {
@@ -479,10 +458,10 @@ mod tests {
             tokio::task::yield_now().await;
             Err(anyhow::anyhow!("metrics are down").into())
         })
-        .with_exceptions({
+        .with_errors({
             let reported = Arc::clone(&reported);
-            move |exceptions, _| {
-                exceptions.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
+            move |errors, _| {
+                errors.report_all(move |error| reported.lock().unwrap().push(error.to_string()));
             }
         })
         .create();
@@ -548,33 +527,19 @@ mod tests {
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
-    #[test]
-    fn output_nobody_reads_ends_the_command_quietly() {
-        let app = Application::configure()
-            .replace_env(crate::config::Env::default())
-            .create();
-        let mut console = Console::captured();
-        let closed = std::io::Error::new(std::io::ErrorKind::BrokenPipe, crate::console::OutputClosed);
-
-        assert_eq!(app.command_failed(&crate::Error::from(closed), &mut console), 141);
-        assert_eq!(console.into_output(), (String::new(), String::new()));
-    }
-
     #[tokio::test]
     async fn commands_end_quietly_once_nothing_reads_their_output() {
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
             .create();
 
+        let mut console = Console::with_closed_stdout();
         let code = app
-            .run_command(
-                "app".into(),
-                vec!["route:list".into(), "--json".into()],
-                &mut Console::with_closed_stdout(),
-            )
+            .run_command("app".into(), vec!["route:list".into(), "--json".into()], &mut console)
             .await;
 
         assert_eq!(code, 141);
+        assert_eq!(console.into_output().1, "", "nothing is written to stderr");
     }
 
     #[test]
@@ -649,7 +614,7 @@ mod tests {
 
     #[test]
     fn the_process_exits_without_waiting_for_blocking_work_that_never_returns() {
-        if std::env::var_os("OMEGA_TEST_BLOCKING_EXIT").is_some() {
+        if std::env::var_os("LARAVEL_TEST_BLOCKING_EXIT").is_some() {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(30));
                 std::process::exit(101);
@@ -670,7 +635,7 @@ mod tests {
                 "--exact",
                 "foundation::console::tests::the_process_exits_without_waiting_for_blocking_work_that_never_returns",
             ])
-            .env("OMEGA_TEST_BLOCKING_EXIT", "1")
+            .env("LARAVEL_TEST_BLOCKING_EXIT", "1")
             .output()
             .unwrap();
 
@@ -725,7 +690,7 @@ mod tests {
                 .create();
             let manager = app.resolve::<DatabaseManager>().await;
             let connection = manager.default_connection()?.typed::<Sqlite>()?;
-            let pool = connection.pool().await?;
+            let pool = connection.native_pool().await?;
             let lease = if held_lease { Some(pool.acquire().await?) } else { None };
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
@@ -828,7 +793,7 @@ mod tests {
             .await
             .default_connection()?
             .typed::<Sqlite>()?
-            .pool()
+            .native_pool()
             .await?;
 
         let finishing = run_and_finish(&app, "work", std::future::pending());
@@ -964,6 +929,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connections_past_the_limit_wait_until_an_open_one_closes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn request(address: SocketAddr) -> tokio::net::TcpStream {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            stream
+        }
+
+        async fn status_line(stream: &mut tokio::net::TcpStream, wait: Duration) -> Option<String> {
+            let mut buffer = [0; 12];
+            tokio::time::timeout(wait, stream.read_exact(&mut buffer))
+                .await
+                .ok()?
+                .unwrap();
+            Some(String::from_utf8_lossy(&buffer).into_owned())
+        }
+
+        for (max, waits) in [(1, true), (0, false)] {
+            let app = Application::configure()
+                .replace_env(crate::config::Env::default())
+                .with_config(move |config, _| config.server.max_connections = max)
+                .create();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                app.serve_on(listener, &mut Console::captured(), async {
+                    let _ = stopped.await;
+                })
+                .await
+            });
+
+            // The first connection stays open after its response, as a keep-alive connection does...
+            let mut first = request(address).await;
+            let status = status_line(&mut first, Duration::from_secs(5)).await;
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 404"));
+
+            let mut second = request(address).await;
+            let early = status_line(&mut second, Duration::from_millis(300)).await;
+            assert_eq!(early.is_none(), waits, "max_connections = {max}");
+
+            if waits {
+                drop(first);
+                let status = status_line(&mut second, Duration::from_secs(5)).await;
+                assert_eq!(status.as_deref(), Some("HTTP/1.1 404"));
+            }
+
+            drop(second);
+            stop.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("shutdown is bounded")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn serving_repeats_ticks_through_failures_then_runs_shutdown_ticks_once() {
         use crate::time::ToSpan;
 
@@ -975,10 +1002,10 @@ mod tests {
             .with_services(|services| {
                 services.instance(Ticked(AtomicUsize::new(0)));
             })
-            .with_exceptions({
+            .with_errors({
                 let reported = Arc::clone(&reported);
-                move |exceptions, _| {
-                    exceptions.report_all(move |error| {
+                move |errors, _| {
+                    errors.report_all(move |error| {
                         assert!(error.to_string().contains("tick error"));
                         assert_eq!(
                             crate::context::get::<String>("job").as_deref(),
@@ -996,7 +1023,7 @@ mod tests {
                         .every(20.milliseconds(), |ticked: Inject<Ticked>| async move {
                             crate::context::add("job", "count");
                             ticked.0.fetch_add(1, Ordering::SeqCst);
-                            Err::<(), _>(crate::abort_with(500, "tick error"))
+                            Err::<(), _>(crate::error::fail("tick error"))
                         })
                         .immediately();
                     ticks
@@ -1028,6 +1055,82 @@ mod tests {
         let total = ticked.0.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(ticked.0.load(Ordering::SeqCst), total, "ticks stop with the server");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_runs_the_ticks_its_host_allows_then_their_shutdown_ticks() {
+        use crate::foundation::Host;
+        use crate::time::ToSpan;
+
+        #[derive(clap::Parser)]
+        #[command(name = "hosting")]
+        struct Hosting;
+
+        #[crate::console::command]
+        impl Hosting {
+            async fn handle(self, events: Inject<Events>) {
+                crate::task::ticks::start(
+                    &Context::expect("hosting"),
+                    Host::Worker {
+                        connection: "redis".to_owned(),
+                        queues: vec!["high".to_owned()],
+                    },
+                );
+                while events.0.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct Events(std::sync::Mutex<Vec<String>>);
+        impl Events {
+            fn push(&self, event: impl Into<String>) {
+                self.0.lock().unwrap().push(event.into());
+            }
+        }
+
+        let app = Application::configure()
+            .replace_env(crate::config::Env::default())
+            .with_services(|services| {
+                services.instance(Events::default());
+            })
+            .with_commands(|commands, _| {
+                commands.add::<Hosting>();
+            })
+            .with_ticks(|ticks, _| {
+                ticks
+                    .every(1.hour(), |events: Inject<Events>| async move { events.push("server") })
+                    .immediately()
+                    .when(Host::is_server)
+                    .run_on_shutdown();
+                ticks
+                    .every(1.hour(), |events: Inject<Events>| async move {
+                        events.push(format!("{:?}", crate::foundation::host()))
+                    })
+                    .immediately()
+                    .when(Host::is_worker);
+                ticks
+                    .every(1.hour(), |events: Inject<Events>| async move {
+                        events.push("high worker stopping")
+                    })
+                    .when(|host| matches!(host, Host::Worker { queues, .. } if queues == &["high"]))
+                    .run_on_shutdown();
+            })
+            .create();
+
+        let (code, _) = run_and_finish(&app, "hosting", std::future::pending()).await;
+
+        assert_eq!(code, 0);
+        let events = app.resolve::<Events>().await;
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [
+                r#"Some(Worker { connection: "redis", queues: ["high"] })"#,
+                "high worker stopping"
+            ],
+        );
+        assert!(app.host().is_some_and(|host| host.is_worker()));
     }
 
     #[tokio::test]
@@ -1132,5 +1235,40 @@ mod tests {
             let expected: &[&str] = if complete { &["held", "final"] } else { &[] };
             assert_eq!(*events.lock().unwrap(), expected);
         }
+    }
+}
+
+/// The application a command runs in, for a command that takes `&Application`.
+#[derive(Default)]
+struct CommandApplication(std::sync::OnceLock<Application>);
+
+impl Application {
+    /// How a command runs another command in this application, as the scheduler does.
+    fn invoke(&self) -> crate::console::Invoke {
+        let app = self.clone();
+
+        crate::console::Invoke(Arc::new(move |arguments, console| {
+            let app = app.clone();
+            Box::pin(async move { app.run_command(OsString::from("app"), arguments, console).await })
+        }))
+    }
+
+    /// The application of the running command.
+    ///
+    /// `#[command]` passes this application to a handler that takes `&Application`.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a console command.
+    #[doc(hidden)]
+    #[must_use]
+    #[track_caller]
+    pub fn __of_command() -> Self {
+        Context::expect("a command's `&Application` argument")
+            .local::<CommandApplication>()
+            .0
+            .get()
+            .cloned()
+            .expect("a command takes `&Application` only when the application runs it")
     }
 }

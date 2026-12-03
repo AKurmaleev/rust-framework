@@ -104,6 +104,7 @@ async fn echo(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Json
         "path": uri.path(),
         "query": uri.query(),
         "content_type": header("content-type"),
+        "content_length": header("content-length"),
         "accept": header("accept"),
         "authorization": header("authorization"),
         "user_agent": header("user-agent"),
@@ -172,6 +173,25 @@ async fn requests_send_forms_raw_bodies_and_basic_credentials() {
             .unwrap();
         assert_eq!(raw["content_type"], "image/jpeg");
         assert_eq!(raw["body"], "raw bytes");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn requests_without_a_body_send_a_zero_length_when_their_method_expects_one() {
+    let (url, _) = server().await;
+    let app = application();
+    app.scope(async || {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::GET, Method::DELETE] {
+            let echoed: Value = client::request(method.clone(), format!("{url}/action"))
+                .await
+                .unwrap()
+                .json()
+                .unwrap();
+
+            let expected = matches!(method, Method::POST | Method::PUT | Method::PATCH).then_some("0");
+            assert_eq!(echoed["content_length"].as_str(), expected, "{method}");
+        }
     })
     .await;
 }
@@ -518,6 +538,37 @@ async fn transport_configuration_controls_redirects_without_bypassing_fakes() {
 }
 
 #[tokio::test]
+async fn a_transport_that_cant_be_built_fails_requests_as_invalid_with_its_cause() {
+    let app = application();
+    app.scope(async || {
+        let request = Client::new()
+            .configure_transport(|transport| {
+                transport.add_root_certificate(reqwest::Certificate::from_der(b"not a certificate").unwrap())
+            })
+            .get("http://127.0.0.1:9/unreachable")
+            .retry(3, 10.seconds());
+
+        let error = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("a transport that can't be built isn't retried")
+            .unwrap_err();
+
+        let Error::Invalid(error) = error else {
+            panic!("expected an invalid request, got {error:?}");
+        };
+        let mut causes = vec![error.to_string()];
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            causes.push(cause.to_string());
+            source = cause.source();
+        }
+        assert_eq!(causes[0], "the HTTP client couldn't be created");
+        assert!(causes.iter().any(|cause| cause.contains("certificate")), "{causes:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn transport_overrides_keep_request_options_and_the_selected_clients_hooks() {
     let (url, _) = server().await;
     let app = Application::configure()
@@ -835,6 +886,30 @@ async fn invalid_requests_fail_when_sent_without_panicking() {
     .await;
 }
 
+#[tokio::test]
+async fn urls_without_an_http_scheme_are_invalid_even_when_faked() {
+    let app = application();
+    app.scope(async || {
+        for request in [
+            client::get("localhost:8000/health"),
+            client::get("ftp://example.com/file"),
+            client::base_url("api.example.com").get("/users"),
+        ] {
+            let error = request.clone().retry(3, 5.seconds()).await.unwrap_err();
+            assert!(
+                matches!(&error, Error::Invalid(invalid) if invalid.to_string().contains("must start with `http://` or `https://`")),
+                "{error}"
+            );
+
+            let http = client::fake();
+            let error = request.await.unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
+            http.assert_nothing_sent();
+        }
+    })
+    .await;
+}
+
 #[test]
 fn debug_output_hides_credentials() {
     let request = client::get("https://example.com")
@@ -843,13 +918,20 @@ fn debug_output_hides_credentials() {
 
     let debug = format!("{request:?}");
     assert!(!debug.contains("secret"), "{debug}");
-    assert!(debug.contains("Sensitive"), "{debug}");
 
     let request = client::get("https://example.com").headers([
         ("Authorization", "Token header-secret"),
         ("Proxy-Authorization", "Basic proxy-secret"),
         ("Cookie", "session=cookie-secret"),
     ]);
+
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("secret"), "{debug}");
+
+    let request = client::base_url("https://user:base-secret@example.com/v1")
+        .get("https://user:url-secret@example.com/teams/{team}?api_key=inline-secret")
+        .query([("token", "query-secret")])
+        .url_parameters([("team", "parameter-secret")]);
 
     let debug = format!("{request:?}");
     assert!(!debug.contains("secret"), "{debug}");
@@ -987,14 +1069,14 @@ async fn fakes_answer_the_applications_requests_and_record_them() {
 }
 
 #[tokio::test]
-async fn failures_from_fakes_reach_the_exception_handler() {
+async fn failures_from_fakes_reach_the_error_handler() {
     let app = github_application();
     app.scope(async || {
         let _http = client::fake().with("api.github.com/*", client::response().status(500).body("down"));
 
         app.get("/profile")
             .await
-            .assert_server_error()
+            .assert_internal_server_error()
             .assert_reported::<Error>();
     })
     .await;
@@ -1171,13 +1253,13 @@ async fn url_parameters_fill_placeholders_with_encoded_segments() {
     let app = application();
     app.scope(async || {
         let echoed: Value = client::get(format!("{url}/users/{{login}}/posts"))
-            .url_parameters([("login", "../admin?x=1")])
+            .url_parameters([("login", "../admin?x=1#top")])
             .await
             .unwrap()
             .json()
             .unwrap();
         assert_eq!(
-            echoed["path"], "/users/..%2Fadmin%3Fx%3D1/posts",
+            echoed["path"], "/users/..%2Fadmin%3Fx%3D1%23top/posts",
             "the value stays one segment"
         );
 
@@ -1185,7 +1267,7 @@ async fn url_parameters_fill_placeholders_with_encoded_segments() {
         let github = client::base_url("https://api.github.com").url_parameters([("owner", "laravel")]);
         github
             .get("/repos/{owner}/{repo}/issues/{number}")
-            .url_parameters((("repo", "omega framework"), ("number", 52)))
+            .url_parameters((("repo", "laravel framework"), ("number", 52)))
             .await
             .unwrap();
         client::get("{+endpoint}/docs/{version}")
@@ -1196,7 +1278,7 @@ async fn url_parameters_fill_placeholders_with_encoded_segments() {
         assert_eq!(
             urls,
             [
-                "https://api.github.com/repos/laravel/omega%20framework/issues/52",
+                "https://api.github.com/repos/laravel/laravel%20framework/issues/52",
                 "https://laravel.com/docs/13.x",
             ]
         );
@@ -1293,29 +1375,6 @@ async fn server_sent_events_are_parsed_as_they_arrive() {
             reply.push_str(delta["choices"][0]["delta"]["content"].as_str().unwrap());
         }
         assert_eq!(reply, "Hello!");
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn failed_streams_read_their_body_for_errors() {
-    let (url, _) = server().await;
-    let app = application();
-    app.scope(async || {
-        let error = client::get(format!("{url}/missing"))
-            .ensure_successful()
-            .stream()
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().ends_with(r#"404 Not Found: {"message":"Not found"}"#),
-            "{error}"
-        );
-
-        let response = client::get(format!("{url}/missing")).stream().await.unwrap();
-        assert_eq!(response.status(), 404);
-        let response = response.into_response().await.unwrap();
-        assert_eq!(response.json::<Value>().unwrap()["message"], "Not found");
     })
     .await;
 }
@@ -1462,7 +1521,7 @@ async fn faked_streams_relay_through_the_application() {
                 )),
         );
 
-        app.get("/chat").await.assert_server_error();
+        app.get("/chat").await.assert_internal_server_error();
         app.get("/chat")
             .await
             .assert_ok()

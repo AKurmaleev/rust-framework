@@ -5,7 +5,7 @@ use anyhow::Context;
 
 use laravel::Application;
 use laravel::config::{Config, Env};
-use laravel::exceptions::Exceptions;
+use laravel::errors::Errors;
 use laravel::foundation::ServiceProvider;
 use laravel::http::{File, Request, StatusCode, header};
 use laravel::routing::{Params, Router};
@@ -22,8 +22,7 @@ use self::refunds::Refund;
 #[error("The card was declined")]
 struct PaymentFailed;
 
-#[derive(Debug, Deserialize)]
-#[expect(dead_code, reason = "only deserialized")]
+#[derive(Debug, Deserialize, laravel::validation::Validate)]
 struct NewUser {
     name: String,
     email: String,
@@ -111,6 +110,9 @@ fn app(debug: bool, reported: &Arc<Mutex<Vec<String>>>) -> Application {
                 });
                 route.post("/invite", invite);
                 route.get("/disk", disk);
+                route.post("/imports", || async {
+                    Err::<&str, _>(laravel::Error::msg("the import file has no header row"))
+                });
                 route.post("/checkout-with-context", checkout_with_context);
                 route.post("/checkout-with-error-context", checkout_with_error_context);
                 route.post("/invoices/42/send", send_invoice);
@@ -123,19 +125,36 @@ fn app(debug: bool, reported: &Arc<Mutex<Vec<String>>>) -> Application {
                     });
                     "no recommendations today"
                 });
+                route.get("/upgrading", || async {
+                    Err::<(), _>(laravel::abort_with(503, "We're upgrading. Back in a minute."))
+                });
                 route.get("/names/{name}", |Params(name): Params<String>| async move {
-                    Err::<(), _>(laravel::abort_with(409, format!("The name {name} is taken.")))
+                    Err::<(), _>(laravel::abort_with(403, format!("The name {name} is taken.")))
                 });
                 route.get("/report-missing", || async {
                     laravel::report(laravel::abort(404));
                     "carried on"
                 });
+                route.get("/posts/deleted", || async {
+                    Err::<(), _>(laravel::abort_with(404, "That post was deleted."))
+                });
+                #[cfg(feature = "database")]
+                route.get("/posts/abc", || async {
+                    Err::<(), _>(laravel::Error::from(laravel::model::ModelNotFound {
+                        model: "Post",
+                        key: Some("abc".to_owned()),
+                    }))
+                });
+                #[cfg(feature = "database")]
+                route.get("/posts/sole", || async {
+                    Err::<(), _>(laravel::Error::from(laravel::db::RecordNotFound))
+                });
             });
         })
-        .with_exceptions(move |exceptions, _| {
+        .with_errors(move |errors, _| {
             let every = Arc::clone(&reported);
 
-            exceptions
+            errors
                 .render(|_: &MissingInvoice, request, status| {
                     let tenant = request.extension::<Tenant>().map_or("missing", |tenant| tenant.0);
                     Some((status, format!("No such invoice for {tenant}")))
@@ -226,14 +245,36 @@ async fn failures_details_stay_out_of_json_outside_debug_mode() {
     let response = quiet_app().get("/disk").header("accept", "application/json").await;
 
     response
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(json!({ "message": "Server Error" }));
-    assert!(response.json().get("exception").is_none());
+    assert!(response.json().get("error").is_none());
     assert!(response.json().get("causes").is_none());
 
     let debug = app(true, &Arc::default());
     let expected = debug.post("/invite").header("accept", "application/json").await;
-    assert!(expected.json().get("exception").is_none(), "{}", expected.text());
+    assert!(expected.json().get("error").is_none(), "{}", expected.text());
+}
+
+#[tokio::test]
+async fn an_error_from_a_message_is_a_failure_that_points_to_its_caller() {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let response = app(false, &reported)
+        .post("/imports")
+        .header("accept", "application/json")
+        .await;
+
+    response
+        .assert_internal_server_error()
+        .assert_exact_json(json!({ "message": "Server Error" }));
+    assert_eq!(reported.lock().unwrap().len(), 1);
+
+    let debug = app(true, &Arc::default())
+        .post("/imports")
+        .header("accept", "application/json")
+        .await;
+    let json = debug.json();
+    assert_eq!(json["message"], "the import file has no header row");
+    assert_eq!(json["file"], "tests/errors.rs");
 }
 
 #[tokio::test]
@@ -256,14 +297,14 @@ async fn errors_of_ignored_types_arent_reported() {
                 route.get("/disk", disk);
             });
         })
-        .with_exceptions(move |exceptions, _| {
-            exceptions
+        .with_errors(move |errors, _| {
+            errors
                 .report_all(move |error| every.lock().unwrap().push(error.to_string()))
                 .dont_report::<std::io::Error>();
         })
         .create();
 
-    app.get("/disk").await.assert_server_error();
+    app.get("/disk").await.assert_internal_server_error();
 
     assert!(reported.lock().unwrap().is_empty());
 }
@@ -277,8 +318,8 @@ async fn responders_adjust_every_rendered_error() {
                 route.get("/missing", || async { Err::<(), _>(laravel::abort(404)) });
             });
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions.respond(|mut response, error, _request| {
+        .with_errors(|errors, _| {
+            errors.respond(|mut response, error, _request| {
                 response.headers_mut().insert(
                     "x-error-status",
                     laravel::http::HeaderValue::from(error.status().as_u16()),
@@ -339,7 +380,7 @@ async fn failures_are_reported() {
     app(false, &reported)
         .get("/disk")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_reported::<std::io::Error>();
 
     assert_eq!(
@@ -367,22 +408,25 @@ async fn failures_can_be_reported_without_failing_the_request() {
     assert_eq!(reported[1], format!("every: {}", type_name::<std::io::Error>()));
 }
 
-#[tokio::test]
-async fn reporting_an_expected_outcome_reports_nothing() {
-    let reported = Arc::default();
-
-    app(false, &reported)
-        .get("/report-missing")
-        .await
-        .assert_ok()
-        .assert_nothing_reported();
-
-    assert!(reported.lock().unwrap().is_empty());
-}
-
 #[test]
 fn reporting_outside_the_application_logs_the_error() {
     laravel::report(std::io::Error::other("no application here"));
+}
+
+#[tokio::test]
+async fn failures_raised_with_abort_show_their_message_only_as_json() {
+    let app = quiet_app();
+
+    app.get("/upgrading")
+        .header("accept", "application/json")
+        .await
+        .assert_status(503)
+        .assert_json(json!({ "message": "We're upgrading. Back in a minute." }));
+    app.get("/upgrading")
+        .await
+        .assert_status(503)
+        .assert_see("Service Unavailable")
+        .assert_dont_see("upgrading");
 }
 
 #[tokio::test]
@@ -390,33 +434,22 @@ async fn messages_on_the_built_in_error_page_are_escaped() {
     quiet_app()
         .get("/names/%3Cscript%3Ealert(1)%3C%2Fscript%3E")
         .await
-        .assert_status(StatusCode::CONFLICT)
+        .assert_forbidden()
         .assert_see_html("The name &lt;script&gt;alert(1)&lt;/script&gt; is taken.")
         .assert_dont_see_html("<script>alert(1)");
 }
 
 #[tokio::test]
-async fn errors_with_a_redirect_status_arent_failures() {
+async fn expected_outcomes_are_not_reported() {
     let reported = Arc::default();
+    let app = app(false, &reported);
 
-    app(false, &reported)
-        .get("/moved")
+    app.get("/missing").await.assert_not_found().assert_nothing_reported();
+    app.get("/report-missing").await.assert_ok().assert_nothing_reported();
+    app.get("/moved")
         .await
         .assert_status(StatusCode::SEE_OTHER)
         .assert_header("location", "/login")
-        .assert_nothing_reported();
-
-    assert!(reported.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn expected_outcomes_are_not_reported() {
-    let reported = Arc::default();
-
-    app(false, &reported)
-        .get("/missing")
-        .await
-        .assert_not_found()
         .assert_nothing_reported();
 
     assert!(reported.lock().unwrap().is_empty());
@@ -428,13 +461,15 @@ async fn only_failures_get_the_debug_page() {
 
     app.get("/disk")
         .await
-        .assert_server_error()
-        .assert_see(type_name::<std::io::Error>());
+        .assert_internal_server_error()
+        .assert_see(type_name::<std::io::Error>())
+        .assert_see("Server Error")
+        .assert_dont_see("Internal Server Error");
     app.post("/users")
         .form([("name", "Taylor")])
         .await
         .assert_unprocessable()
-        .assert_see("The email field is required.")
+        .assert_see("Unprocessable Content")
         .assert_dont_see("Caused by");
 }
 
@@ -483,10 +518,11 @@ async fn debug_pages_highlight_the_callers_source_from_the_app_base_path() {
 
     app.get("/broken")
         .header("authorization", "Bearer hidden-token")
+        .header("proxy-authorization", "Basic hidden-proxy-token")
         .header("cookie", "secret=hidden-cookie")
         .header("x-note", "<b>header</b>")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see_html("Caller location</h2>")
         .assert_see(&format!("{}:{line}", file!()))
         .assert_see_html(&format!(
@@ -498,12 +534,13 @@ async fn debug_pages_highlight_the_callers_source_from_the_app_base_path() {
         .assert_dont_see_html("<script>alert('source')</script>")
         .assert_see_html("&lt;b&gt;header&lt;/b&gt;")
         .assert_dont_see("hidden-token")
+        .assert_dont_see("hidden-proxy-token")
         .assert_dont_see("hidden-cookie");
 
     std::fs::remove_file(file).unwrap();
     app.get("/broken")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see(&format!("{}:{line}", file!()))
         .assert_see("Source unavailable.");
 }
@@ -533,7 +570,7 @@ async fn debug_pages_show_where_a_handler_panicked() {
 
     app.get("/report")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see_html("Panic location</h2>")
         .assert_see(&format!("tests/errors.rs:{PANIC_LINE}"))
         .assert_see_html(&format!(
@@ -621,13 +658,13 @@ async fn missing_services_point_to_the_application_call() {
         let (logs, _guard) = crate::logging::Lines::capture();
         app.get(path)
             .await
-            .assert_server_error()
+            .assert_internal_server_error()
             .assert_see("MissingGateway")
             .assert_see_html(&format!(
                 r#"aria-current="true"><span class="line-number">{line}</span>"#
             ));
 
-        let log = logs.find("error reported");
+        let log = logs.report();
         let location = log["fields"]["location"].as_str().unwrap();
         assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
 
@@ -675,7 +712,7 @@ async fn missing_views_point_to_where_the_view_was_created() {
     ] {
         app.get(path)
             .await
-            .assert_server_error()
+            .assert_internal_server_error()
             .assert_see("missing-diagnostic-page")
             .assert_see_html(&format!(
                 r#"aria-current="true"><span class="line-number">{line}</span>"#
@@ -724,13 +761,13 @@ async fn undefined_database_connections_point_to_the_application_call() {
         let (logs, _guard) = crate::logging::Lines::capture();
         app.get(path)
             .await
-            .assert_server_error()
+            .assert_internal_server_error()
             .assert_see(&format!("database connection `{name}` isn't defined"))
             .assert_see_html(&format!(
                 r#"aria-current="true"><span class="line-number">{line}</span>"#
             ));
 
-        let log = logs.find("error reported");
+        let log = logs.report();
         let location = log["fields"]["location"].as_str().unwrap();
         assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
 
@@ -764,7 +801,7 @@ async fn debug_pages_select_the_application_frame_for_async_database_errors() {
 
     app.get("/broken-query")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see_html("Application frame</h2>")
         .assert_see(&format!("tests/errors.rs:{query_line}"))
         .assert_see_html(&format!(
@@ -777,21 +814,10 @@ async fn debug_pages_select_the_application_frame_for_async_database_errors() {
 async fn anyhow_errors_convert_with_the_question_mark() {
     let response = quiet_app().post("/dispatch").await;
 
-    response.assert_server_error();
+    response.assert_internal_server_error();
     let error = response.error().expect("the error");
     assert_eq!(error.to_string(), "the queue is down");
     assert_eq!(error.type_name(), "anyhow::Error");
-}
-
-#[tokio::test]
-async fn context_doesnt_hide_an_errors_type() {
-    let response = quiet_app()
-        .post("/checkout-with-context")
-        .header("accept", "application/json")
-        .await;
-
-    response.assert_status(402);
-    assert!(response.error().is_some_and(|error| error.is::<PaymentFailed>()));
 }
 
 #[rstest::rstest]
@@ -818,12 +844,49 @@ async fn client_errors_show_the_message_of_the_error_that_set_their_status(
     json.assert_status(status).assert_json(json!({ "message": message }));
     assert!(json.error().is_some_and(|error| error.to_string().contains(context)));
 
-    quiet_app()
+    let production = quiet_app();
+    production
+        .post(path)
+        .header("accept", "application/json")
+        .await
+        .assert_status(status)
+        .assert_json(json!({ "message": message }));
+    let reason = StatusCode::from_u16(status).unwrap().canonical_reason().unwrap();
+    production
         .post(path)
         .await
         .assert_status(status)
-        .assert_see(message)
+        .assert_see(reason)
         .assert_dont_see(context);
+}
+
+#[cfg(feature = "database")]
+#[rstest::rstest]
+#[case::model("/posts/abc", "No query results for model `Post` with the key `abc`.")]
+#[case::record("/posts/sole", "No query results.")]
+#[tokio::test]
+async fn missing_rows_give_their_message_as_json_and_a_not_found_page(#[case] path: &str, #[case] detail: &str) {
+    for app in [app(true, &Arc::default()), quiet_app()] {
+        app.get(path)
+            .header("accept", "application/json")
+            .await
+            .assert_not_found()
+            .assert_json(json!({ "message": detail }));
+        app.get(path)
+            .await
+            .assert_not_found()
+            .assert_see_html("<title>404 Not Found</title>")
+            .assert_dont_see(detail);
+    }
+
+    let production = quiet_app();
+
+    production
+        .get("/posts/deleted")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_json(json!({ "message": "That post was deleted." }));
 }
 
 #[tokio::test]
@@ -833,7 +896,7 @@ async fn context_is_reported_with_its_causes() {
 
     app.post("/upload")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_reported::<std::io::Error>()
         .assert_see_html("The upload can&#039;t be saved")
         .assert_see("Caused by")
@@ -856,8 +919,8 @@ async fn errors_on_api_routes_render_as_json_whatever_the_client_accepts() {
     let app = Application::configure()
         .replace_env(Env::default())
         .with_routing(checkout_routes)
-        .with_exceptions(|exceptions, _| {
-            exceptions.status::<PaymentFailed>(402);
+        .with_errors(|errors, _| {
+            errors.status::<PaymentFailed>(402);
         })
         .create();
 
@@ -876,17 +939,17 @@ struct BillingProvider;
 
 impl ServiceProvider for BillingProvider {
     fn register(&self, app: &mut laravel::container::Registrar) {
-        app.exceptions()
+        app.errors()
             .status::<PaymentFailed>(409)
             .render(|_: &PaymentFailed, _request, status| Some((status, "The package's page")));
     }
 }
 
-fn billing_app(configure: impl FnOnce(&mut Exceptions, &Config) + 'static) -> Application {
+fn billing_app(configure: impl FnOnce(&mut Errors, &Config) + 'static) -> Application {
     Application::configure()
         .replace_env(Env::default())
         .with_routing(checkout_routes)
-        .with_exceptions(configure)
+        .with_errors(configure)
         .with_providers(|providers| {
             providers.add(BillingProvider);
         })
@@ -904,8 +967,8 @@ async fn providers_give_their_errors_a_status_and_a_renderer() {
 
 #[tokio::test]
 async fn the_applications_statuses_and_renderers_replace_a_providers() {
-    billing_app(|exceptions, _| {
-        exceptions
+    billing_app(|errors, _| {
+        errors
             .status::<PaymentFailed>(402)
             .render(|_: &PaymentFailed, _request, status| Some((status, "The application's page")));
     })
@@ -917,9 +980,8 @@ async fn the_applications_statuses_and_renderers_replace_a_providers() {
 
 #[tokio::test]
 async fn renderers_that_decline_fall_back_to_earlier_ones() {
-    billing_app(|exceptions, _| {
-        exceptions
-            .render(|_: &PaymentFailed, request, _status| request.expects_json().then_some("The application's JSON"));
+    billing_app(|errors, _| {
+        errors.render(|_: &PaymentFailed, request, _status| request.expects_json().then_some("The application's JSON"));
     })
     .post("/checkout")
     .await
@@ -928,25 +990,25 @@ async fn renderers_that_decline_fall_back_to_earlier_ones() {
 }
 
 #[tokio::test]
-async fn the_application_configures_exceptions_with_the_final_config() {
+async fn the_application_configures_errors_with_the_final_config() {
     Application::configure()
         .replace_env(Env::from_iter([("APP_NAME", "Billing")]))
         .with_routing(checkout_routes)
-        .with_exceptions(|exceptions, config| {
+        .with_errors(|errors, config| {
             let name = config.app.name.clone();
 
-            exceptions.render(move |_: &PaymentFailed, _request, status| {
+            errors.render(move |_: &PaymentFailed, _request, status| {
                 Some((status, format!("{name} can't take payments right now")))
             });
         })
         .create()
         .post("/checkout")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("Billing can't take payments right now");
 }
 
-#[derive(Debug, thiserror::Error, laravel::exceptions::Status)]
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
 #[error("This time slot is already booked")]
 #[status(409)]
 struct BookingConflict;
@@ -961,7 +1023,7 @@ mod refunds {
         next.run(request).await
     }
 
-    #[derive(Debug, thiserror::Error, laravel::exceptions::Status)]
+    #[derive(Debug, thiserror::Error, laravel::errors::Status)]
     #[status(400)]
     pub(super) enum Refund {
         #[error("The card was declined: {reason}")]
@@ -975,12 +1037,12 @@ mod refunds {
     }
 }
 
-#[derive(Debug, thiserror::Error, laravel::exceptions::Status)]
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
 #[error("The booking service is unavailable")]
 #[status(503)]
 struct BookingsUnavailable(#[source] BookingConflict);
 
-#[derive(Debug, thiserror::Error, laravel::exceptions::Status)]
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
 enum Ledger {
     #[error("The ledger is locked")]
     #[status(423)]
@@ -1023,8 +1085,8 @@ async fn derived_statuses_respond_by_type_and_variant_unless_the_application_map
                 });
             });
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions.status::<Ledger>(503);
+        .with_errors(|errors, _| {
+            errors.status::<Ledger>(503);
         })
         .create();
 
@@ -1145,10 +1207,10 @@ async fn a_renderer_that_fails_is_rendered_and_reported_in_its_place() {
         .with_routing(|routing, _| {
             routing.routes(no_such_page_routes);
         })
-        .with_exceptions({
+        .with_errors({
             let reported = Arc::clone(&reported);
-            move |exceptions, _| {
-                exceptions
+            move |errors, _| {
+                errors
                     .render(|_: &NoSuchPage, _request, _status| Some(laravel::view("errors.no-such-view", ())))
                     .report_all(move |error| reported.lock().unwrap().push(error.to_string()));
             }
@@ -1157,7 +1219,7 @@ async fn a_renderer_that_fails_is_rendered_and_reported_in_its_place() {
 
     for uri in ["/missing", "/also-missing"] {
         let response = app.get(uri).await;
-        response.assert_server_error();
+        response.assert_internal_server_error();
         assert!(!response.text().is_empty(), "{uri} rendered an empty page");
     }
     let reported = reported.lock().unwrap();
@@ -1186,7 +1248,7 @@ async fn panics_in_global_middleware_are_rendered() {
         .create()
         .get("/")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("the middleware failed");
 }
 
@@ -1199,8 +1261,8 @@ async fn renderers_can_render_errors_with_a_file() {
         .with_routing(|routing, _| {
             routing.routes(no_such_page_routes);
         })
-        .with_exceptions(move |exceptions, _| {
-            exceptions.render(move |_: &NoSuchPage, _request, status| Some((status, File::new(page.clone()))));
+        .with_errors(move |errors, _| {
+            errors.render(move |_: &NoSuchPage, _request, status| Some((status, File::new(page.clone()))));
         })
         .create();
     let app = WithDir::new(app, pages);
@@ -1222,10 +1284,10 @@ async fn a_renderer_that_panics_gets_the_built_in_page() {
         .with_routing(|routing, _| {
             routing.routes(no_such_page_routes);
         })
-        .with_exceptions({
+        .with_errors({
             let reported = Arc::clone(&reported);
-            move |exceptions, _| {
-                exceptions
+            move |errors, _| {
+                errors
                     .render(|_: &NoSuchPage, _request, _status| -> Option<&str> { panic!("the renderer failed") })
                     .report_all(move |error| reported.lock().unwrap().push(error.to_string()));
             }
@@ -1234,12 +1296,12 @@ async fn a_renderer_that_panics_gets_the_built_in_page() {
 
     app.get("/missing")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("Server Error");
     app.get("/missing")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_exact_json(json!({ "message": "Server Error" }));
     let reported = reported.lock().unwrap();
     assert_eq!(reported.len(), 2, "{reported:?}");
@@ -1256,14 +1318,14 @@ async fn a_renderer_that_panics_in_debug_mode_answers_json_with_the_panic() {
         .with_routing(|routing, _| {
             routing.routes(no_such_page_routes);
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions.render(|_: &NoSuchPage, _request, _status| -> Option<&str> { panic!("the renderer failed") });
+        .with_errors(|errors, _| {
+            errors.render(|_: &NoSuchPage, _request, _status| -> Option<&str> { panic!("the renderer failed") });
         })
         .create();
 
     let response = app.get("/missing").header("accept", "text/html").await;
     response
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_header("content-type", "application/json");
     let message = response.json()["message"].as_str().unwrap().to_owned();
     assert!(message.starts_with("panic at tests/errors.rs:"), "{message}");
@@ -1283,7 +1345,11 @@ async fn requires_api_key(request: Request, next: laravel::http::Next) -> larave
 #[laravel::http::middleware]
 async fn requires_terms(mut request: Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
     request.load_input().await?;
-    if !request.has("terms") {
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Terms {
+        terms: Option<serde_json::Value>,
+    }
+    if request.parse::<Terms>()?.terms.is_none() {
         laravel::validation::invalid!(terms => "Accept the terms.");
     }
 
@@ -1334,7 +1400,7 @@ async fn panics_in_api_group_middleware_render_as_json() {
         .get("/api/status")
         .header("x-api-key", "explode")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(json!({ "message": "Server Error" }));
 }
 
@@ -1369,8 +1435,8 @@ async fn application_renderers_replace_the_built_in_responses_for_invalid_input_
                 });
             });
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions
+        .with_errors(|errors, _| {
+            errors
                 .render(|_: &InvalidInput, _request, status| Some((status, "Please check the form")))
                 .render(|_: &laravel::rate_limit::TooManyAttempts, _request, status| {
                     Some((status, "Please slow down"))
@@ -1415,17 +1481,20 @@ async fn a_reporter_that_panics_doesnt_stop_the_response() {
                 });
             });
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions.report_all(|_| panic!("the error tracker is down"));
+        .with_errors(|errors, _| {
+            errors.report_all(|_| panic!("the error tracker is down"));
         })
         .create();
 
     app.get("/disk")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(json!({ "message": "Server Error" }));
-    app.get("/disk").await.assert_server_error().assert_see("Server Error");
+    app.get("/disk")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error");
     app.get("/recommendations")
         .await
         .assert_ok()

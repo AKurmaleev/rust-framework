@@ -1,4 +1,4 @@
-# Email verification
+# Email Verification
 
 - [Introduction](#introduction)
 - [Setting up verification](#setting-up-verification)
@@ -12,14 +12,14 @@
 <a name="introduction"></a>
 ## Introduction
 
-Before you send invoices or password reset links to the address a user signed up with, you'll want to know that they can read mail sent there. Laravel emails the user a signed link, checks the link when they open it, and keeps users who haven't verified their email out of the routes you choose. Your application provides the page that asks users to check their inbox.
+Many web applications require users to confirm their email address before accessing sensitive features or receiving transactional mail. Laravel can send a signed verification link to the user's inbox, validate it when opened, and protect routes with middleware, while leaving your application in charge of rendering the verification notice page.
 
-Before you start, set up [authentication](authentication.md), so users can log in.
+Before getting started, configure [authentication](authentication.md) so users can sign in.
 
 <a name="setting-up-verification"></a>
 ## Setting up verification
 
-To turn on verification, derive `MustVerifyEmail` for your `User`. The derive reads the user's address from the `email` field, and whether they've verified it from the `email_verified_at` field. The skeleton's `User` and its migration already have both:
+To enable email verification, derive `MustVerifyEmail` on your `User` model. The derive reads the user's address from `email` and verification timestamp from `email_verified_at`. New applications include both columns on `User` and in its migration:
 
 ```rust
 use laravel::auth::{Authenticatable, MustVerifyEmail};
@@ -27,7 +27,7 @@ use laravel::model::model;
 use laravel::time::Timestamp;
 
 #[model]
-#[derive(Clone, Debug, Serialize, Authenticatable, MustVerifyEmail)]
+#[derive(Authenticatable, MustVerifyEmail)]
 pub struct User {
     pub id: i64,
     pub email: String,
@@ -36,7 +36,7 @@ pub struct User {
 }
 ```
 
-Verification links go out by [mail](mail.md), to `mail::to(&user)`. If your `User` doesn't convert into a mail address yet, add the conversion in `src/models/user.rs`, as [Recipients](mail.md#recipients) describes:
+Laravel sends verification links using the [mail](mail.md) system by passing your user to `mail::to(&user)`. To make `User` usable as a recipient, implement `From<&User> for Address` in `src/models/user.rs` (see [Recipients](mail.md#recipients)):
 
 ```rust
 use laravel::mail::Address;
@@ -48,27 +48,38 @@ impl From<&User> for Address {
 }
 ```
 
-Verification needs three routes for logged-in users: a notice page that asks the user to check their inbox, a form that sends a new link, and the route the link opens. Throttle the last two, so nobody can use the form to flood a user's inbox or try links over and over. Give each throttle its own [bucket](rate-limiting.md#throttling-routes), so a user who asks for a few new links can still open one:
+Email verification requires three routes behind `Authenticate`: a notice page prompting the user to check their inbox, a route to resend the verification email, and the route that handles clicking the verification link. Throttle the resend and verify routes with separate [buckets](rate-limiting.md#throttling-routes) to prevent inbox flooding and brute-force attempts while allowing users who request a new link to open it immediately:
 
 ```rust
 use laravel::auth::Authenticate;
 use laravel::http::middleware::Throttle;
-use laravel::rate_limit::Limit;
 
 route.middleware(Authenticate).group(|route| {
     route.get("/verify-email", verification::notice);
 
     route
         .post("/verify-email", verification::resend)
-        .middleware(Throttle::new(Limit::per_minute(6)).bucket("verification-resend"));
+        .middleware(Throttle::per_minute(6).bucket("verification-resend"));
 
     route
         .get("/verify-email/{id}/{hash}", verification::verify)
-        .middleware(Throttle::new(Limit::per_minute(6)).bucket("verification-verify"));
+        .middleware(Throttle::per_minute(6).bucket("verification-verify"));
 });
 ```
 
-Each link carries the user's ID and a hash of their address in the `{id}` and `{hash}` parameters, so the link route needs both. Laravel finds the notice page and the link route through the handlers you [mark](authentication.md#marking-pages) with `#[laravel::auth::page(verification_notice)]` and `#[laravel::auth::page(verify_email)]`, as the handlers below do. If a marked handler has no route, or the link route lacks a parameter, the application refuses to serve requests, with an error that names the attribute.
+Each verification link carries the user's ID and a hash of their email address in the `{id}` and `{hash}` parameters, so the verification route needs both. To let Laravel locate the notice page and verification route, [mark](authentication.md#marking-pages) those two handlers with `#[laravel::auth::page(..)]`:
+
+```rust
+#[laravel::auth::page(verification_notice)]
+pub async fn notice(user: Authenticated<User>) -> laravel::Result<Response> {
+    // ...
+}
+
+#[laravel::auth::page(verify_email)]
+pub async fn verify(verification: EmailVerification<User>) -> laravel::Result<Redirect> {
+    // ...
+}
+```
 
 <a name="sending-verification-links"></a>
 ## Sending verification links
@@ -80,49 +91,61 @@ use laravel::auth::{Auth, EmailVerification};
 use laravel::hash::Password;
 use laravel::model::create;
 use laravel::prelude::*;
-use laravel::validation::Valid;
 
-#[laravel::form]
+#[laravel::input]
 #[validate(anyone)]
 pub struct SignUp {
-    #[validate(required, max_length = 255)]
+    #[validate(required, max_length(255))]
     name: String,
-    #[validate(required, email)]
+    #[transform(lowercase)]
+    #[validate(required, email, unique(User::email))]
     email: String,
-    #[validate(required, min_length = 8, confirmed)]
+    #[validate(required, password, confirmed)]
     password: Password,
 }
 
-pub async fn sign_up(auth: Auth<User>, verification: EmailVerification<User>, Valid(form): Valid<SignUp>) -> laravel::Result<Redirect> {
-    let user = create!(User { name: &form.name, email: &form.email, password: &form.password }).await?;
+pub async fn sign_up(
+    auth: Auth<User>,
+    verification: EmailVerification<User>,
+    Valid(form): Valid<SignUp>,
+) -> laravel::Result<Redirect> {
+    let user = create!(User {
+        name: &form.name,
+        email: &form.email,
+        password: &form.password,
+    })
+    .await?;
 
     auth.login(&user).await?;
 
     verification.send_link(&user).await?;
 
-    Ok(Redirect::route(dashboard::show, ()))
+    Ok(redirect!(dashboard::show))
 }
 ```
 
-`send_link` [queues](mail.md#queueing-mail) a `VerificationEmail` to the user, with a link that works for 60 minutes. It sends nothing to a user who has already verified their email.
+`send_link` [queues](mail.md#queueing-mail) a `VerificationEmail` containing a signed link valid for 60 minutes. It does nothing if the user's email is already verified.
 
 Emails get lost and links expire, so the notice page has a form that asks for a new link, which posts to the `resend` handler. Both handlers send a user who has already verified their email, such as in another tab, on to the page they wanted:
 
 ```rust
-use laravel::auth::{Authenticated, EmailVerification, MustVerifyEmail};
+use laravel::auth::{EmailVerification, MustVerifyEmail};
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
 #[laravel::auth::page(verification_notice)]
-pub async fn notice(user: Authenticated<User>) -> laravel::Result<Response> {
+pub async fn notice(user: Authenticated<User>) -> Response {
     if user.has_verified_email() {
-        return Ok(Redirect::intended(dashboard::show, ()).into_response());
+        return Redirect::intended(dashboard::show, ()).into_response();
     }
 
-    Ok(inertia::render("auth/VerifyEmail", props! { "email" => &user.email })?.into_response())
+    inertia::render("auth/VerifyEmail", props! { "email" => &user.email }).into_response()
 }
 
-pub async fn resend(user: Authenticated<User>, verification: EmailVerification<User>) -> laravel::Result<Redirect> {
+pub async fn resend(
+    user: Authenticated<User>,
+    verification: EmailVerification<User>,
+) -> laravel::Result<Redirect> {
     if user.has_verified_email() {
         return Ok(Redirect::intended(dashboard::show, ()));
     }
@@ -154,45 +177,77 @@ pub async fn verify(verification: EmailVerification<User>) -> laravel::Result<Re
 
 `verify` checks that the link hasn't been changed or expired, and that it was sent to the logged-in user at their current address. Then it sets the user's `email_verified_at` to now, and returns the user. A user who opens the same link twice gets the same result.
 
-`verify` fails in these cases:
+`verify` rejects invalid requests in three cases:
 
-- A guest gets a redirect to the login page. Once they log in, `Redirect::intended` brings them back to the link.
-- An expired or changed link gets a `403` with an [`InvalidSignature`](urls.md#responding-to-invalid-signed-routes) error.
-- A link for another user, or for an address the user no longer has, gets a `403` with an `InvalidVerificationLink` error.
+- Guests are redirected to the login page; after signing in, `Redirect::intended` returns them to the verification link.
+- Expired or tampered links return a `403` with [`InvalidSignature`](urls.md#responding-to-invalid-signed-routes).
+- Links belonging to another user or an outdated email address return a `403` with `InvalidVerificationLink`.
 
-You may [render](errors.md#rendering-errors) either error as a page that offers a new link.
+Rather than showing a `403` error page for an expired or invalid link, you can catch `InvalidSignature` and `InvalidVerificationLink` right inside the handler and redirect the user back to the verification notice page with a status message:
+
+```rust
+use laravel::auth::{EmailVerification, InvalidVerificationLink};
+use laravel::prelude::*;
+use laravel::url::InvalidSignature;
+
+#[laravel::auth::page(verify_email)]
+pub async fn verify(verification: EmailVerification<User>) -> laravel::Result<Redirect> {
+    if let Err(error) = verification.verify().await {
+        if error.is::<InvalidSignature>() || error.is::<InvalidVerificationLink>() {
+            return Ok(redirect!(notice).with(
+                "status",
+                "That verification link has expired or is invalid. Please request a new one.",
+            ));
+        }
+
+        return Err(error);
+    }
+
+    Ok(Redirect::intended(dashboard::show, ()).with("status", "Your email is verified."))
+}
+```
+
+You may also handle either error globally by registering a custom [error renderer](errors.md#rendering-errors).
 
 <a name="requiring-a-verified-email"></a>
 ## Requiring a verified email
 
-Some pages, such as billing, should wait until the user has verified their email. The `EnsureEmailIsVerified` middleware lets only those users through. Put it after `Authenticate`:
+Some pages, such as billing, should wait until the user has verified their email. The `RequireVerifiedEmail` middleware lets only those users through. Put it after `Authenticate`:
 
 ```rust
-use laravel::auth::{Authenticate, EnsureEmailIsVerified};
+use laravel::auth::{Authenticate, RequireVerifiedEmail};
 
-route.middleware(Authenticate).middleware(EnsureEmailIsVerified).group(|route| {
+route.middleware(Authenticate).middleware(RequireVerifiedEmail).group(|route| {
     route.get("/billing", billing::show);
 });
 ```
 
-The middleware sends a user who hasn't verified their email to your notice page. Once they open the link, `Redirect::intended` in your `verify` handler sends them back to the page they asked for. A request that expects JSON gets a `403` instead.
+`RequireVerifiedEmail` redirects unverified users to your notice page. Once they open the link, `Redirect::intended` in your `verify` handler sends them back to the page they originally requested. Requests expecting JSON receive a `403` instead.
 
-If `User` doesn't derive `MustVerifyEmail`, the middleware lets every logged-in user through. To check a user in your own code, call `user.has_verified_email()`.
+If `User` doesn't derive `MustVerifyEmail`, `RequireVerifiedEmail` allows every logged-in user through. To check verification status directly in your own code, call `user.has_verified_email()`:
+
+```rust
+use laravel::auth::MustVerifyEmail;
+
+if !user.has_verified_email() {
+    // ...
+}
+```
 
 <a name="changing-the-email"></a>
 ## Changing a user's email
 
-A new address needs verifying too. When a user changes their email, clear `email_verified_at` in the same update, then send a link to the new address:
+Whenever a user updates their email address, clear `email_verified_at` in the same update and send a new verification link to the updated address:
 
 ```rust
-use laravel::auth::{Authenticated, EmailVerification};
+use laravel::auth::EmailVerification;
 use laravel::model::update;
 use laravel::prelude::*;
-use laravel::validation::Valid;
 
-#[laravel::form]
+#[laravel::input]
 #[validate(authenticated)]
 pub struct UpdateEmail {
+    #[transform(lowercase)]
     #[validate(required, email)]
     email: String,
 }
@@ -210,17 +265,19 @@ pub async fn update_email(
 }
 ```
 
-Links sent to the old address stop working, because each link works only while the user still has the address it was sent to.
+Any verification link sent to the previous address becomes invalid immediately because each link is hashed against the user's current email address.
 
 <a name="customizing-the-verification-email"></a>
 ## Customizing the verification email
 
-The verification email is `laravel::auth::VerificationEmail`, with the subject "Verify your email address". It uses the [mail components](mail.md#mail-components). To change its wording or layout, copy the framework's `resources/views/auth/verify-email.html` to `resources/views/vendor/laravel/auth/verify-email.html` in your application, and edit your copy. The view receives `url`, the link, and `minutes`, how long the link works.
+By default, Laravel sends verification links using the built-in `laravel::auth::VerificationEmail` mailable, which uses the subject "Verify your email address" and renders with Laravel's [mail components](mail.md#mail-components).
+
+To customize the email's wording or layout without writing a custom mailable, copy `resources/views/auth/verify-email.html` to `resources/views/vendor/laravel/auth/verify-email.html` in your application and edit it to fit your brand. The template receives `url` for the signed verification link and `minutes` for the expiration window.
 
 To send a [mailable](mail.md#writing-mailables) of your own, build the link with `url`, and queue your mailable wherever you would call `send_link`. This `VerifyYourEmail` mailable greets the user by name, and renders `resources/views/mail/verify-your-email.html`:
 
 ```rust
-use laravel::auth::{Authenticated, EmailVerification, MustVerifyEmail};
+use laravel::auth::{EmailVerification, MustVerifyEmail};
 use laravel::mail::{self, Mailable};
 use laravel::prelude::*;
 
@@ -231,7 +288,10 @@ pub struct VerifyYourEmail {
     pub url: String,
 }
 
-pub async fn resend(user: Authenticated<User>, verification: EmailVerification<User>) -> laravel::Result<Redirect> {
+pub async fn resend(
+    user: Authenticated<User>,
+    verification: EmailVerification<User>,
+) -> laravel::Result<Redirect> {
     if user.has_verified_email() {
         return Ok(Redirect::intended(dashboard::show, ()));
     }
@@ -249,39 +309,31 @@ Unlike `send_link`, your own email goes out even to a user who has already verif
 <a name="testing"></a>
 ## Testing
 
-To test email verification, [fake mail](mail.md#testing), take the link from the queued `VerificationEmail`, and open it as the user:
+To test email verification, [fake mail](mail.md#testing), read the signed `url` from the queued `VerificationEmail`, and visit it as the user:
 
 ```rust
+use app::models::User;
 use laravel::auth::VerificationEmail;
 use laravel::mail;
-use laravel::model::create;
 use laravel::testing::prelude::*;
 
 #[laravel::test]
 async fn users_can_verify_their_email(app: Application) -> laravel::Result<()> {
     let mail = mail::fake();
-    let user = create!(User { name: "Taylor", email: "taylor@laravel.com", password: "password" }).await?;
+    let user = User::factory().unverified().create().await?;
 
     app.post("/verify-email").acting_as(&user).await.assert_redirect();
 
     let emails = mail.queued::<VerificationEmail>();
-    let text = emails[0].text().unwrap();
-    let link = text.split_whitespace().find(|word| word.starts_with("http://localhost/verify-email/")).unwrap();
+    let link = &emails[0].mailable().url;
 
-    app.get(link).acting_as(&user).await.assert_redirect_to_route(dashboard::show, ());
+    app.get(link)
+        .acting_as(&user)
+        .await
+        .assert_redirect_to(route!(dashboard::show)?);
 
     Ok(())
 }
 ```
 
-To test a page for verified users, create the user with `email_verified_at` already set:
-
-```rust
-let user = create!(User {
-    name: "Taylor",
-    email: "taylor@laravel.com",
-    password: "password",
-    email_verified_at: Some(laravel::now().timestamp()),
-})
-.await?;
-```
+The default `User` [factory](factories.md) creates verified users out of the box, so use `User::factory().create().await?` for verified users and `.unverified()` when testing unverified accounts.

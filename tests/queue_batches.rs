@@ -134,9 +134,9 @@ pub(crate) fn create_batch_tables(driver: Driver) -> [&'static str; 2] {
                 pending_jobs INT NOT NULL,
                 failed_jobs INT NOT NULL,
                 options LONGTEXT NOT NULL,
-                created_at BIGINT NOT NULL,
-                cancelled_at BIGINT NULL,
-                finished_at BIGINT NULL
+                created_at DATETIME(6) NOT NULL,
+                cancelled_at DATETIME(6) NULL,
+                finished_at DATETIME(6) NULL
             )",
             "CREATE TABLE job_batch_jobs (
                 batch_id VARCHAR(36) NOT NULL,
@@ -153,9 +153,9 @@ pub(crate) fn create_batch_tables(driver: Driver) -> [&'static str; 2] {
                 pending_jobs INTEGER NOT NULL,
                 failed_jobs INTEGER NOT NULL,
                 options TEXT NOT NULL,
-                created_at BIGINT NOT NULL,
-                cancelled_at BIGINT,
-                finished_at BIGINT
+                created_at TIMESTAMP(6) NOT NULL,
+                cancelled_at TIMESTAMP(6),
+                finished_at TIMESTAMP(6)
             )",
             "CREATE TABLE job_batch_jobs (
                 batch_id VARCHAR(36) NOT NULL,
@@ -991,11 +991,11 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
         .await;
     result
         .assert_exit_code(1)
+        .assert_error_output_contains(&format!("2 failed jobs of batch `{id}` retried."))
         .assert_error_output_contains(&format!(
             "batch `{cancelled}` was cancelled, so its failed jobs can't be retried"
         ))
         .assert_error_output_contains("no batch has the ID `missing`");
-    assert_eq!(result.error_output().matches("` retried.").count(), 2);
     work(&app, "").await.assert_successful();
     let mut retried = records(&app).await;
     retried[..2].sort();
@@ -1022,8 +1022,14 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
 async fn prune_batches_deletes_old_batches_with_their_jobs() {
     let directory = crate::support::TempDir::new("queue-batches-prune");
     let app = sqlite(&directory, "database").await;
-    let now = jiff::Timestamp::now().as_second();
-    let (old, recent) = (now - 48 * 3600, now - 3600);
+    let now = jiff::Timestamp::now();
+    let literal = |hours: u64| {
+        format!(
+            "'{}'",
+            (now - Duration::from_secs(hours * 3600)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        )
+    };
+    let (old, recent) = (literal(48), literal(1));
     let mut ids = Vec::new();
     for name in ["old finished", "recent finished", "old unfinished", "old cancelled"] {
         ids.push(dispatch(&app, queue::batch([item(name), item(name)])).await);

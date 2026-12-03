@@ -7,6 +7,7 @@
         - [Templates and topics](#transport-options)
     - [Amazon SES](#amazon-ses)
     - [Failing over](#failing-over)
+    - [Defining your own mailers](#defining-your-own-mailers)
 - [Writing mailables](#writing-mailables)
     - [Building the message yourself](#building-the-message-yourself)
 - [Mail views](#mail-views)
@@ -28,14 +29,14 @@
 <a name="introduction"></a>
 ## Introduction
 
-Most applications email their users, such as an order confirmation when an order ships or a link that resets a forgotten password. With `laravel::mail`, you describe each kind of email as a mailable, a struct whose fields fill in an email [view](views.md). Then you send it through Resend, Amazon SES, or a transport of your own.
+Sending transactional email such as order confirmations and password resets should be clean and predictable. With `laravel::mail`, you represent each type of email as a mailable struct whose fields populate an email [view](views.md), and deliver it through Resend, Amazon SES, or a custom transport.
 
-Laravel doesn't include an SMTP transport. A package can add one, as [Writing a transport](#writing-a-transport) describes.
+Laravel does not bundle an SMTP transport out of the box, though applications and packages may add one by [writing a custom transport](#writing-a-transport).
 
 <a name="configuration"></a>
 ## Configuration
 
-The mail configuration names the default mailer, the sender, and the mailers themselves. Most applications only set these variables in `.env`:
+The mail configuration names the default mailer, the sender, and the mailers themselves. To get started, set these variables in `.env`:
 
 | Variable | Sets | Default |
 | --- | --- | --- |
@@ -44,42 +45,21 @@ The mail configuration names the default mailer, the sender, and the mailers the
 | `MAIL_QUEUE_CONNECTION`, `MAIL_QUEUE` | Where [queued email](#queueing-mail) goes | The default queue connection and queue |
 | `MAIL_LOGO_URL` | The image in the [email header](#mail-views) | None, so the header shows `APP_NAME` |
 
-The skeleton defines its mailers in `src/config/mail.rs`, where you may add your own:
-
-```rust
-// src/config/mail.rs
-use laravel::config::mail::{Mail, MailerConfig, Resend, Ses};
-use laravel::config::{self, Env};
-
-#[config::section]
-fn mail(env: &Env) -> Mail {
-    let mut mail = Mail::from_env(env);
-
-    mail.add_mailer("resend", Resend::from_env(env));
-    mail.add_mailer("ses", Ses::from_env(env));
-    mail.add_mailer("log", MailerConfig::Log);
-    mail.add_mailer("failover", MailerConfig::failover(["resend", "ses"]));
-
-    mail
-}
-```
-
 <a name="mailers"></a>
-<a name="choosing-a-mailer"></a>
 ### Mailers
 
 Each mailer sends email through a transport:
 
-| Transport | Sends email |
+| Transport | Description |
 | --- | --- |
-| `resend` | Through [Resend's API](#resend). |
-| `ses` | Through [Amazon SES](#amazon-ses). Needs the `ses` feature. |
-| `log` | Nowhere. It writes each email to the log. |
-| `failover` | Through the first of several other mailers that works. See [Failing over](#failing-over). |
+| `resend` | Sends through [Resend's API](#resend). |
+| `ses` | Sends through [Amazon SES](#amazon-ses). Requires the `ses` feature. |
+| `log` | Writes each email to the application log instead of sending. |
+| `failover` | Tries mailers in order until one succeeds when [failing over](#failing-over). |
 
-The `log` mailer is the default, so a new application sends nothing until you choose a provider. Keep it for local development. It logs each email's sender, recipients, and subject at `info`, and the bodies at `debug`, so you can read what your application would have sent.
+The `log` mailer is the default, so a new application sends nothing until you choose a provider. Keep it for local development. It logs each email's sender, recipients, subject, and plain-text body at `info`, and the HTML body at `debug`, so you can read what your application would have sent.
 
-To send one email through a mailer other than the default, such as the `ses` mailer from your configuration, start with `mail::mailer` instead of `mail::to`. With the `OrderShipped` mailable from [Sending mail](#sending-mail):
+To send one email through a mailer other than the default, such as the `ses` mailer, start with `mail::mailer` instead of `mail::to`:
 
 ```rust
 mail::mailer("ses").to(&customer).send(OrderShipped::new(order)?).await?;
@@ -88,11 +68,11 @@ mail::mailer("ses").to(&customer).send(OrderShipped::new(order)?).await?;
 <a name="resend"></a>
 ### Resend
 
-[Resend](https://resend.com) needs only an API key and no Cargo feature, so it's the shortest path from the `log` mailer to real email. Set `RESEND_KEY` to your API key, and select the mailer:
+[Resend](https://resend.com) needs only an API key and no Cargo feature, so it's the shortest path from the `log` mailer to real email. Set `RESEND_API_KEY` to your API key, and select the mailer:
 
 ```ini
 MAIL_MAILER=resend
-RESEND_KEY=re_123
+RESEND_API_KEY=re_123
 ```
 
 <a name="transport-options"></a>
@@ -106,7 +86,10 @@ use laravel::view::{data, view};
 
 Message::new()
     .subject("Welcome to Acme")
-    .with(resend::Template::new("welcome").variable("CTA_LINK", "https://acme.test/start"));
+    .with(
+        resend::Template::new("welcome")
+            .variable("CTA_LINK", "https://acme.test/start"),
+    );
 
 Message::new()
     .subject("What's new in October")
@@ -122,7 +105,7 @@ A Resend template supplies the body, so the first message has no `view`, `html`,
 To send through Amazon SES, enable Laravel's `ses` feature in your `Cargo.toml`:
 
 ```toml
-laravel-rust = { path = "../rust-framework", features = ["ses"] }
+laravel-rust = { version = "0.1", features = ["ses"] }
 ```
 
 The `ses` mailer reads `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN`. Without them, it uses the AWS SDK's defaults, such as a server's IAM role. `SES_CONFIGURATION_SET` sends every email with that configuration set:
@@ -136,16 +119,50 @@ SES_CONFIGURATION_SET=transactional
 <a name="failing-over"></a>
 ### Failing over
 
-When your provider has an outage, a failover mailer sends through a backup. `MailerConfig::failover(["resend", "ses"])` defines a mailer that tries each mailer in order, logs a warning when one fails, and moves on to the next. To use it, select it as your default mailer:
+When your provider has an outage, a failover mailer sends through a backup. The built-in `failover` mailer tries `resend`, then `ses`, and logs a warning when one fails before moving on to the next. To use it, select it as your default mailer:
 
 ```ini
 MAIL_MAILER=failover
 ```
 
+To fail over in a different order, or between other mailers, [define your own](#defining-your-own-mailers) `failover` mailer:
+
+```rust
+mail.add_mailer("failover", MailerConfig::failover(["ses", "resend"]));
+```
+
+<a name="defining-your-own-mailers"></a>
+### Defining your own mailers
+
+When you need another mailer beyond the defaults, such as a second Resend account for marketing email, create a `src/config/mail.rs` [configuration file](configuration.md#config-files). Start from `Mail::from_env`, which already includes the mailers above, and add yours:
+
+```rust
+// src/config/mail.rs
+use laravel::config::mail::{Mail, Resend};
+use laravel::config::{self, Env};
+
+#[config::section]
+fn mail(env: &Env) -> Mail {
+    let mut mail = Mail::from_env(env);
+
+    mail.add_mailer("marketing", Resend::new(env.require::<String>("RESEND_MARKETING_KEY")));
+
+    mail
+}
+```
+
+Then add the file to `src/config/mod.rs`:
+
+```rust
+mod mail;
+```
+
+You may then send through the mailer by name, as in `mail::mailer("marketing")`.
+
 <a name="writing-mailables"></a>
 ## Writing mailables
 
-A mailable is a struct that describes one kind of email. You may keep your mailables in a module such as `src/mail.rs`. Derive `Mailable`, and the struct's fields become the data of its view. Say your application has an `Order` [model](models.md):
+A mailable is a struct representing one kind of email, typically placed in `src/mail.rs`. Derive `Mailable` to expose its fields directly to its email view. For example, suppose your application has an `Order` [model](models.md):
 
 ```rust
 use laravel::mail::Mailable;
@@ -158,31 +175,51 @@ pub struct OrderShipped {
 }
 ```
 
-The email's view is named after the struct in kebab case, so `OrderShipped` renders `resources/views/mail/order-shipped.html`. The view reads each field by its name, as in `{{ order.id }}`, so each field's type must implement `Serialize`. The derive renders the view as the HTML body, and generates a [plain text body](#plain-text-versions) from it.
+The email's view is named after the struct in kebab case, so `OrderShipped` renders `resources/views/mail/order-shipped.html`. The view reads each field by its name, as in `{{ order.id }}`, so each field's type must implement `Serialize`.
 
-`#[mail(..)]` on the struct takes these options:
+By default, `#[derive(Mailable)]` renders that view as the email's HTML body and automatically generates a matching [plain-text version](#plain-text-versions) from it, ensuring mail clients and spam filters receive both formats without you having to maintain two separate templates.
 
-| Option | Sets | Default |
-| --- | --- | --- |
-| `subject` | The subject. A `{field}` placeholder shows a field of the struct, as in `subject = "Order #{order_id} has shipped"` | The struct's name as words, such as `Order Shipped` |
-| `view` | The view, such as `view = "mail.shipped"` | `mail.` and the struct's name in kebab case |
-| `text` | A view for the text body, instead of text generated from `view`. With `text` and no `view`, the email has only a text body | Text generated from the view |
-
-Values such as URLs belong in a constructor. Laravel builds the email in the code that sends it, so the constructor has the current request's configuration and context:
+You can customize the subject, HTML view, and plain-text view using options in `#[mail(..)]`. If you omit `subject`, Laravel converts the struct name into words (such as `"Order Shipped"`). Subject strings may also interpolate struct fields using `{field}` placeholders, and `view` overrides the default template path:
 
 ```rust
-use laravel::url;
+#[derive(Mailable)]
+#[mail(subject = "Order #{order_id} has shipped", view = "mail.shipped")]
+pub struct OrderShipped {
+    pub order_id: i64,
+    pub url: String,
+}
+```
+
+If you prefer to write a dedicated plain-text template instead of using the generated text body, pass `text` alongside `view` (or specify `text` on its own to send a plain-text-only email):
+
+```rust
+#[derive(Mailable)]
+#[mail(
+    subject = "Your order has shipped",
+    view = "mail.shipped",
+    text = "mail.shipped-text",
+)]
+pub struct OrderShipped {
+    pub order: Order,
+    pub url: String,
+}
+```
+
+When a mailable needs computed fields (such as a route URL or a formatted total), define a constructor on the struct so callers do not have to build those values every time they send the email. Because you construct the mailable inside your handler or job, the constructor has access to `route!`, `laravel::config()`, and the current request context:
+
+```rust
+use laravel::prelude::*;
 
 impl OrderShipped {
     pub fn new(order: Order) -> laravel::Result<Self> {
-        let url = url::route(orders::show, [("order", order.id)])?;
+        let url = route!(orders::show, &order)?;
 
         Ok(Self { order, url })
     }
 }
 ```
 
-Fields may also add recipients and attachments. `#[mail(to)]`, `cc`, `bcc`, and `reply_to` take a field that converts into [recipients](#recipients), and the view still receives it. `#[mail(attach)]` takes an [`Attachment`](#attachments), which the view doesn't receive:
+You can also annotate struct fields to set recipients and attachments directly on the mailable. `#[mail(to)]`, `#[mail(cc)]`, `#[mail(bcc)]`, and `#[mail(reply_to)]` accept any type that converts into [recipients](#recipients) while keeping the field available in your template, whereas `#[mail(attach)]` attaches an [`Attachment`](#attachments) without passing it to the template:
 
 ```rust
 use laravel::mail::{Attachment, Mailable};
@@ -197,8 +234,6 @@ pub struct InvoicePaid {
 }
 ```
 
-A mailable needs no registration and no Serde derives. Even a [queued](#queueing-mail) email renders in the code that sends it, and the queue holds the rendered email.
-
 <a name="building-the-message-yourself"></a>
 ### Building the message yourself
 
@@ -206,7 +241,7 @@ For tags, headers, or a message that changes with its data, implement `Mailable`
 
 ```rust
 use laravel::mail::{Mailable, Message};
-use laravel::url;
+use laravel::prelude::*;
 use laravel::view::{data, view};
 
 pub struct OrderShipped {
@@ -214,8 +249,8 @@ pub struct OrderShipped {
 }
 
 impl Mailable for OrderShipped {
-    fn build(self) -> laravel::Result<Message> {
-        let url = url::route(orders::show, [("order", self.order.id)])?;
+    fn build(&self) -> laravel::Result<Message> {
+        let url = route!(orders::show, &self.order)?;
 
         Ok(Message::new()
             .subject(format!("Order #{} has shipped", self.order.id))
@@ -241,7 +276,9 @@ impl Mailable for OrderShipped {
 | `tag` | A name and a value that the provider stores with the email, for filtering and webhooks. |
 | `with` | An option for one provider, such as a [Resend template](#transport-options). |
 
-`Message` is a mailable too, so an email that needs no struct of its own can be a message:
+`build` borrows `&self` so the [mail fake](#testing) can retain the mailable for assertions in tests. Pass fields by reference (such as `.to(&self.user)` and `.text(&self.summary)`), and clone owned values when needed (such as `.attach(self.pdf.clone())`, since `Attachment` shares its underlying bytes cheaply).
+
+Because `Message` itself implements `Mailable`, you may send quick one-off emails without defining a dedicated struct:
 
 ```rust
 use laravel::mail::{self, Message};
@@ -254,7 +291,7 @@ mail::to("ops@example.com")
 <a name="mail-views"></a>
 ## Mail views
 
-A mail view is an ordinary [view](views.md) in `resources/views`. Extend `laravel::mail.message` to give it Laravel's email frame: a header that shows your logo or `APP_NAME` and links to `APP_URL`, and a footer. Put the email's body in the `content` block:
+Mail views are standard [views](views.md) stored in `resources/views`. Extending `laravel::mail.message` wraps your email in Laravel's default responsive layout, complete with a branded header (displaying your logo or `APP_NAME` linked to `APP_URL`) and footer. Place your email's body inside the `content` block:
 
 ```html
 <!-- resources/views/mail/order-shipped.html -->
@@ -263,22 +300,34 @@ A mail view is an ordinary [view](views.md) in `resources/views`. Extend `larave
 
 {% block content %}
     <h1>Your order shipped</h1>
-    <p>Order #{{ order.id }} is on its way.</p>
+    <p>
+        Thanks for shopping with us! We've packed up order #{{ order.id }} and handed it
+        to the carrier.
+    </p>
+    <p>
+        Use the tracking link below for the latest updates. It may take a few hours for
+        the first scan to appear.
+    </p>
 
-    {% call mail.panel() %}Arriving {{ order.eta }}{% endcall %}
+    {% call mail.panel() %}
+        <strong>Estimated delivery</strong><br>
+        {{ order.eta }}
+    {% endcall %}
 
     {{ mail.button("Track your order", url) }}
 {% endblock %}
 ```
 
-Mail views render without the current request, so they don't receive the session, validation errors, or data shared with `laravel::view::share`. Data that `with_views` [shares with every view](views.md#sharing-data-with-all-views) still applies.
+Mail views render without the current request, so they don't receive the session, validation errors, or data shared with `laravel::view::share`.
 
 To show your logo in the header, set `MAIL_LOGO_URL` to a public URL. Use a PNG 64 pixels tall and at most 400 pixels wide, because Gmail and Outlook don't show SVG images.
 
 <a name="mail-components"></a>
 ### Mail components
 
-`laravel::mail.components` holds [macro components](templates.md#components-with-macros) for the parts most emails share. Import them in each view that uses them, as above:
+![An order-shipped email with an estimated delivery date range and a Track your order button](images/mail-order-shipped.webp)
+
+Laravel's built-in mail components give your emails a clean, modern design that looks great out of the box and works well for most applications, saving you from wrestling with email HTML and inline styles. Import the [macro components](templates.md#components-with-macros) from `laravel::mail.components` in each view that uses them, as shown above:
 
 | Component | Shows |
 | --- | --- |
@@ -304,7 +353,7 @@ Every mail view can read `app_name`, `app_url`, and `mail_logo`, from `APP_NAME`
 <a name="plain-text-versions"></a>
 ### Plain text versions
 
-Some people read email as plain text, and spam filters trust an email more when it has a text body. `view` generates a text body for every email. It renders the view a second time with simpler markup for each component, then converts the result to text. The order email above becomes:
+Some people read email as plain text, and spam filters trust an email more when it has a text body. `view` generates a text body for every email by rendering the template with simplified component markup and converting that HTML into plain text. The order email above becomes:
 
 ```text
 Acme: https://acme.test
@@ -376,37 +425,47 @@ A copy of `components.html` replaces every component, so keep the ones you don't
 <a name="previewing-mail"></a>
 ### Previewing mail
 
-While you design an email, you'll want to see it in your browser without sending it to an inbox. `mail::render` returns the `Email` that a transport would receive, without sending it, so a development route can return its HTML:
+While designing an email, you can preview it directly in your browser without sending it. Structs deriving `Mailable` implement `IntoResponse` automatically, so a development route can return a mailable directly:
 
 ```rust
-use laravel::mail;
-use laravel::view::Html;
+use laravel::prelude::*;
 
-pub async fn preview(Params(id): Params<i64>) -> laravel::Result<Html> {
-    let order = Order::find_or_fail(id).await?;
-    let email = mail::render(OrderShipped::new(order)?)?;
-
-    Ok(Html::raw(email.html().unwrap_or_default()))
+pub async fn preview(order: Order) -> laravel::Result<OrderShipped> {
+    OrderShipped::new(order)
 }
 ```
+
+`Message` and `Email` also implement `IntoResponse`. For a mailable that implements `Mailable` manually (without `#[derive(Mailable)]`), pass it to `mail::render` and return the rendered `Email`:
+
+```rust
+use laravel::mail::{self, Email};
+use laravel::prelude::*;
+
+pub async fn preview(order: Order) -> laravel::Result<Email> {
+    mail::render(OrderShipped::new(order)?)
+}
+```
+
+Both render the email's HTML body when present, or fall back to its plain-text body for text-only emails.
 
 <a name="sending-mail"></a>
 ## Sending mail
 
-To send a mailable, name its recipients with `mail::to` and choose how to send it. Most handlers should `queue` their email, so the request doesn't wait for the provider and a worker retries the email if the provider fails:
+To send a mailable, specify its recipients with `mail::to` and call `queue`, `send`, or `send_background`. Most handlers should `queue` email so HTTP responses don't wait on the mail provider and queue workers can retry transient failures:
 
 ```rust
 use laravel::mail;
+use laravel::prelude::*;
 
 use crate::mail::OrderShipped;
+use crate::models::Order;
 
 pub async fn ship(Params(id): Params<i64>) -> laravel::Result<Redirect> {
-    let order = Order::find_or_fail(id).await?;
-    let customer = User::find_or_fail(order.user_id).await?;
+    let order = Order::query().with(Order::user).find_or_fail(id).await?;
 
     // Ship the order...
 
-    mail::to(&customer).queue(OrderShipped::new(order)?).await?;
+    mail::to(&order.user).queue(OrderShipped::new(order)?).await?;
 
     Ok(Redirect::back())
 }
@@ -414,15 +473,22 @@ pub async fn ship(Params(id): Params<i64>) -> laravel::Result<Redirect> {
 
 Sending takes ownership of the mailable. To keep using a value after you send it, give the mailable a clone, as in `OrderShipped::new(order.clone())?`.
 
-There are three ways to send:
+All three delivery methods render and validate the email immediately before returning, so template errors or invalid addresses surface at the call site before anything reaches your mail provider:
 
-| Method | The caller waits for | Retries | Survives a crash |
-| --- | --- | --- | --- |
-| `send` | The provider | No | No |
-| `send_background` | Nothing | No | No |
-| `queue` | The queue | Yes | Yes |
+- **`queue`** pushes the rendered email onto your [queue](#queueing-mail), returning immediately while queue workers deliver it with automatic retries that survive crashes and deploys.
+- **`send`** delivers the email synchronously and waits for the provider's response, which is useful inside a console command or a background job that already handles retries:
 
-Each of them renders the email before it returns, so a view that fails to render or an invalid address fails in the code that sends, and nothing reaches the provider. A mailable that sets its own recipients, with `#[mail(to)]`, may skip `to`, as in `mail::queue(invoice_paid)`.
+```rust
+mail::to(&order.user).send(OrderShipped::new(order)?).await?;
+```
+
+- **`send_background`** spawns an in-process task to deliver the email without waiting on the provider or requiring a queue worker, though it will not retry or survive a restart.
+
+If a mailable already defines its recipient using `#[mail(to)]`, you can skip `mail::to` altogether and pass the mailable straight to `mail::queue`, `mail::send`, or `mail::send_background`:
+
+```rust
+mail::queue(InvoicePaid { user, total, pdf }).await?;
+```
 
 <a name="recipients"></a>
 ### Recipients
@@ -430,7 +496,7 @@ Each of them renders the email before it returns, so a view that fails to render
 `to`, `cc`, and `bcc` accept a `&str`, a `String`, an `(email, name)` pair, an `Address`, or an array, `Vec`, or slice of them. To send to your users directly, implement `From<&User> for Address` once, such as in `src/models/user.rs`:
 
 ```rust
-use laravel::mail::{self, Address};
+use laravel::mail::Address;
 
 impl From<&User> for Address {
     fn from(user: &User) -> Self {
@@ -439,16 +505,17 @@ impl From<&User> for Address {
 }
 ```
 
-Then you may pass a `&User`, as in any of these:
+Once implemented, you can pass `&User` (as well as loaded relationships like `&order.user` or `&team.members`, plain email strings, `(email, name)` pairs, or collections of them) to `to`, `cc`, and `bcc`:
 
 ```rust
 mail::to(&user);
+mail::to(&order.user);
 mail::to(("taylor@laravel.com", "Taylor Otwell"));
 mail::to(["taylor@laravel.com", "james@laravel.com"]);
 mail::to(&user).cc("sales@example.com").bcc("audit@example.com");
 ```
 
-The same conversion covers an [`Authenticated<User>`](authentication.md#retrieving-the-logged-in-user), so a handler can send to the logged-in user. Say your application has a `Welcome` mailable:
+The same conversion covers [`Authenticated<User>`](authentication.md#retrieving-the-logged-in-user), so handlers can send directly to the signed-in user. For example, suppose your application defines a `Welcome` mailable:
 
 ```rust
 use laravel::auth::Authenticated;
@@ -468,7 +535,7 @@ pub async fn resend_welcome(user: Authenticated<User>) -> laravel::Result<&'stat
 ```rust
 use laravel::time::ToSpan;
 
-mail::to(&customer)
+mail::to(&order.user)
     .queue(OrderShipped::new(order)?)
     .delay(10.minutes())
     .on_connection("redis")
@@ -492,10 +559,12 @@ pub struct SendDeliveryUpdate {
 #[job]
 impl SendDeliveryUpdate {
     async fn handle(self) -> laravel::Result<()> {
-        let order = Order::find_or_fail(self.order_id).await?;
-        let customer = User::find_or_fail(order.user_id).await?;
+        let order = Order::query()
+            .with(Order::user)
+            .find_or_fail(self.order_id)
+            .await?;
 
-        mail::to(&customer).send(OrderShipped::new(order)?).await?;
+        mail::to(&order.user).send(OrderShipped::new(order)?).await?;
 
         Ok(())
     }
@@ -505,47 +574,76 @@ impl SendDeliveryUpdate {
 <a name="sending-in-the-background"></a>
 ### Sending in the background
 
-`send_background` sends the email without a queue, and without making the caller wait for the provider. In the `ship` handler, there's no `.await`:
+If you want to send an email without waiting for your mail provider and without running a queue worker, call `send_background`. Unlike `send` and `queue`, `send_background` is synchronous (no `.await` needed) because it renders the email immediately and hands off delivery to an in-process background task:
 
 ```rust
-mail::to(&customer).send_background(OrderShipped::new(order)?)?;
+mail::to(&order.user).send_background(OrderShipped::new(order)?)?;
 ```
 
-The email sends from a background task in the same process, and Laravel reports its errors. Inside a database transaction, it waits for the commit. A background send isn't retried and doesn't survive a crash or a deploy, so use `queue` for email that must arrive.
+If called inside a database transaction, the background send waits until the transaction commits before delivering the email, and any delivery errors are reported automatically. Because background tasks are not persisted, they are not retried on failure and will not survive a process restart or deploy, so use [`queue`](#queueing-mail) for email that must be delivered reliably.
 
 <a name="attachments"></a>
 ## Attachments
 
-To attach a file, pass an `Attachment` to the message's `attach` method, or to a derived mailable's `#[mail(attach)]` field. This function builds an invoice email from a PDF your application has rendered:
+To attach files to a derived mailable, add an `Attachment` field annotated with `#[mail(attach)]` (or chain `.attach(..)` when [building a `Message` manually](#building-the-message-yourself)):
 
 ```rust
-use laravel::mail::{Attachment, Message};
+use laravel::mail::{self, Attachment, Mailable};
 
-pub fn invoice_email(number: i64, pdf: Vec<u8>) -> Message {
-    Message::new()
-        .subject(format!("Invoice #{number}"))
-        .attach(Attachment::from_bytes(pdf, format!("Invoice-{number}.pdf")))
-        .attach(Attachment::from_path("resources/terms.pdf"))
+#[derive(Mailable)]
+#[mail(subject = "Invoice #{number}")]
+pub struct InvoicePaid {
+    pub number: i64,
+    #[mail(attach)]
+    pub invoice: Attachment,
+    #[mail(attach)]
+    pub terms: Attachment,
 }
+
+mail::to(&user)
+    .queue(InvoicePaid {
+        number,
+        invoice: Attachment::from_bytes(pdf, format!("Invoice-{number}.pdf")),
+        terms: Attachment::from_path("resources/terms.pdf"),
+    })
+    .await?;
 ```
 
-These constructors cover the places a file comes from:
+An email's attachments may total up to 25 MiB. You can chain `.name(..)` and `.content_type(..)` on any `Attachment` to override the filename and MIME type shown to the recipient (by default, the name comes from the path or URL and the MIME type is inferred from the extension).
 
-| Constructor | Attaches | Reads the file |
-| --- | --- | --- |
-| `from_bytes(contents, name)` | Bytes you already have, such as a `Vec<u8>` or a `String` | Already in memory |
-| `from_upload(&file)` | An [uploaded file](requests.md) | When you await it |
-| `from_storage(path)`, `from_storage_disk(disk, path)` | A file on a [storage disk](filesystem.md) | When the email sends |
-| `from_path(path)` | A file that ships with your application, relative to its base path | When the email sends |
-| `from_url(url)` | A file at an HTTPS URL | When the email sends |
+#### Attaching files from disk or URLs
 
-`name` and `content_type` set the file name and content type that the recipient sees. The name defaults to the last segment of the path or URL, and the content type to a guess from the name. An email's attachments may hold up to 25 MiB together.
+Use `Attachment::from_path` to attach a file shipped with your application (relative to the application base path), or `Attachment::from_url` to attach a remote file over HTTPS. Both read the file when the email is sent:
 
-A queued email's job holds bytes and uploads in full, but holds only the path of a storage file. For a queued email with a large file, store the file on a disk that your workers can reach, and attach it with `from_storage_disk`. This handler emails a signed contract that the user uploads:
+```rust
+let terms = Attachment::from_path("resources/terms.pdf");
+
+let guide = Attachment::from_url("https://acme.test/guides/onboarding.pdf")
+    .name("Onboarding.pdf")
+    .content_type("application/pdf");
+```
+
+#### Attaching in-memory bytes and uploads
+
+Use `Attachment::from_bytes` when you already have the file's contents in memory (such as a generated `Vec<u8>` or `String`), or `Attachment::from_upload` to attach an [uploaded file](requests.md#files), such as the `receipt` field of a validated form:
+
+```rust
+let invoice = Attachment::from_bytes(pdf, format!("Invoice-{number}.pdf"));
+
+let receipt = Attachment::from_upload(&form.receipt).await?;
+```
+
+#### Attaching files from storage
+
+Use `Attachment::from_storage` (for your default [storage disk](filesystem.md)) or `Attachment::from_storage_disk` to attach a file stored on disk or S3.
+
+Whereas `from_bytes` and `from_upload` serialize the full file bytes into a queued email's job payload, storage attachments store only the file path and read the file when the worker sends the email. For queued emails with large files, store the upload on a shared disk first and attach it with `from_storage_disk`:
 
 ```rust
 use laravel::auth::Authenticated;
+use laravel::http::UploadedFile;
 use laravel::mail::{self, Attachment, Mailable};
+use laravel::prelude::*;
 
 #[derive(Mailable)]
 pub struct ContractReceived {
@@ -553,13 +651,23 @@ pub struct ContractReceived {
     pub contract: Attachment,
 }
 
-pub async fn store(user: Authenticated<User>, request: Request) -> laravel::Result<Redirect> {
-    let contract = request.file("contract").or_abort(422)?;
-    let path = contract.store("mail-attachments").disk("s3").await?;
+#[laravel::input]
+#[validate(authenticated)]
+pub struct StoreContract {
+    #[validate(required, mimes("pdf"))]
+    contract: UploadedFile,
+}
+
+pub async fn store(
+    user: Authenticated<User>,
+    Valid(form): Valid<StoreContract>,
+) -> laravel::Result<Redirect> {
+    let path = form.contract.store("mail-attachments").disk("s3").await?;
 
     mail::to(&user)
         .queue(ContractReceived {
-            contract: Attachment::from_storage_disk("s3", path).name("Contract.pdf"),
+            contract: Attachment::from_storage_disk("s3", path)
+                .name("Contract.pdf"),
         })
         .await?;
 
@@ -567,7 +675,7 @@ pub async fn store(user: Authenticated<User>, request: Request) -> laravel::Resu
 }
 ```
 
-`store` generates a file name, so set `name` to the name the recipient sees. The file must still exist when the email sends, including retries a minute or more later. Laravel doesn't delete it, so remove old files with a storage lifecycle rule or a [scheduled task](scheduling.md).
+Because `store` generates a random filename, chain `.name(..)` so the recipient sees a friendly filename. Make sure the file remains on disk until the email and any retries complete; clean up old attachments with a storage lifecycle rule or a [scheduled task](scheduling.md).
 
 <a name="inline-images"></a>
 ### Inline images
@@ -591,11 +699,13 @@ Laravel [traces](tracing.md) each email in a `mail.render` span and a `mail.send
 <a name="writing-a-transport"></a>
 ## Writing a transport
 
-To send through another provider, write a transport. A transport implements `laravel::mail::Transport`, which has one async method. This Postmark transport uses Laravel's [HTTP client](http-client.md), so the HTTP fake can test it:
+To deliver email through another provider, implement the `laravel::mail::Transport` trait. For example, this Postmark transport uses Laravel's [HTTP client](http-client.md) so you can test it cleanly with the HTTP fake:
 
 ```rust
 use laravel::http::client;
 use laravel::mail::{Email, SentMessage, Transport};
+use serde::Deserialize;
+use serde_json::json;
 
 pub struct PostmarkTransport {
     pub token: String,
@@ -629,52 +739,50 @@ impl Transport for PostmarkTransport {
 }
 ```
 
-The transport receives an email that Laravel has already rendered and checked. Return the provider's errors from `send`, and a queue worker retries a queued email. A `4xx` response from `ensure_successful`, other than `408`, `409`, or `429`, fails the email without a retry, because sending it again would fail the same way.
+The transport receives an email that Laravel has already rendered and validated. Return provider errors from `send` so queue workers retry failed deliveries. A `4xx` response from `ensure_successful`, other than `408`, `409`, or `429`, fails the email immediately without retrying because repeating the request would receive the same rejection.
 
-Register the transport as a driver from a [service provider](providers.md). The provider reads the token into a config section, and the driver's factory builds the transport on the mailer's first send:
+Register the transport driver and add a mailer for it in `src/app.rs`. The driver factory runs lazily on the mailer's first send (if you are shipping a reusable transport as a crate, register it inside a [service provider](packages.md#service-providers) instead):
 
 ```rust
-use laravel::config::{Config, Env};
-use laravel::container::Registrar;
-use laravel::foundation::ServiceProvider;
+// src/app.rs
+use laravel::Application;
+use laravel::config::mail::MailerConfig;
 
 pub struct PostmarkConfig {
     pub token: String,
 }
 
-pub struct PostmarkProvider;
-
-impl ServiceProvider for PostmarkProvider {
-    fn config(&self, config: &mut Config, env: &Env) {
+Application::configure()
+    .with_config(|config, env| {
         config.set(PostmarkConfig {
             token: env.get("POSTMARK_TOKEN").unwrap_or_default(),
         });
-    }
 
-    fn register(&self, app: &mut Registrar) {
+        config
+            .mail
+            .add_mailer("postmark", MailerConfig::custom("postmark"));
+    })
+    .with_services(|app| {
         app.mail().extend("postmark", async |app, _mailer| {
             let token = app.config().section::<PostmarkConfig>().token.clone();
 
             Ok(PostmarkTransport { token })
         });
-    }
-}
+    })
 ```
 
-Then define a mailer that uses the driver in `src/config/mail.rs`, and select it:
-
-```rust
-mail.add_mailer("postmark", MailerConfig::custom("postmark"));
-```
+Then select the mailer and supply its token in `.env`:
 
 ```ini
 MAIL_MAILER=postmark
+POSTMARK_TOKEN=pm_123
 ```
 
-A transport may also read options that a message sets with `with`, as the `resend` transport reads its templates. Define one by implementing `TransportOption`, and read it in `send` with `email.option::<MessageStream>()?`:
+A custom transport may also define provider-specific options (like Resend's templates and topics) by implementing `TransportOption`:
 
 ```rust
 use laravel::mail::TransportOption;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub struct MessageStream(pub String);
@@ -684,10 +792,26 @@ impl TransportOption for MessageStream {
 }
 ```
 
+Attach the option when building a `Message` with `with`, then read it inside your transport's `send` method using `email.option`:
+
+```rust
+// When building the message...
+Message::new()
+    .subject("Product updates")
+    .view(view("mail.updates", data! {}))
+    .with(MessageStream("broadcast".into()));
+
+// Inside PostmarkTransport::send...
+let stream = email
+    .option::<MessageStream>()?
+    .map(|option| option.0)
+    .unwrap_or_else(|| "outbound".into());
+```
+
 <a name="testing"></a>
 ## Testing
 
-When you test code that sends email, you want to know which email it sent and to whom, without reaching a provider. `mail::fake()` records email instead of sending it. The fake records the rendered email, so your assertions cover the views, and a template error fails the test:
+When you test code that sends email, you want to know which email it sent and to whom, without reaching a provider. `mail::fake()` records email instead of sending it. The fake keeps each mailable with the email it rendered, so your assertions can check the mailable's fields as well as the views. It also reads each file attached with `from_path` or `from_storage`, so a template error or a missing attachment fails the test, even for an email you queue:
 
 ```rust
 use laravel::mail;
@@ -696,14 +820,22 @@ use laravel::testing::prelude::*;
 
 #[laravel::test]
 async fn shipping_an_order_emails_the_customer(app: Application) -> laravel::Result<()> {
-    let user = create!(User { name: "Taylor", email: "taylor@laravel.com", password: "password" }).await?;
+    let user = create!(User {
+        name: "Taylor",
+        email: "taylor@laravel.com",
+        password: "password",
+    })
+    .await?;
+
     let order = create!(Order { user_id: user.id, total: 2500 }).await?;
+
     let mail = mail::fake();
 
-    app.post(&format!("/orders/{}/ship", order.id)).await.assert_redirect();
+    app.post(format!("/orders/{}/ship", order.id)).await.assert_redirect();
 
-    mail.assert_queued_where::<OrderShipped>(|email| {
-        email.has_to("taylor@laravel.com") && email.html().unwrap().contains("Track your order")
+    mail.assert_queued_where::<OrderShipped>(|queued| {
+        queued.mailable().order.id == order.id
+            && queued.has_to("taylor@laravel.com")
     });
 
     Ok(())
@@ -719,12 +851,35 @@ async fn shipping_an_order_emails_the_customer(app: Application) -> laravel::Res
 | `assert_sent_times::<T>(count)`, `assert_queued_times::<T>(count)` | A mailable of type `T` was sent, or queued, exactly `count` times |
 | `assert_not_sent::<T>()` | No mailable of type `T` was sent or queued |
 | `assert_nothing_sent()` | No email was sent or queued |
-| `sent::<T>()`, `queued::<T>()` | Each sent, or queued, email of type `T`, in order |
+| `sent::<T>()`, `queued::<T>()` | Each sent, or queued, email of type `T` with its mailable, in order |
 
-The predicate receives the `Email`, with accessors such as `subject()`, `html()`, and `text()`, and `has_to`, `has_cc`, and `has_bcc` to check recipients. For a queued email, it can also check where the job would go, with `connection()`, `queue()`, and `delay()`:
+The predicate passed to `assert_sent_where` or `assert_queued_where` receives the recorded email, which provides `subject()`, `html()`, `text()`, `has_to`, `has_cc`, `has_bcc`, and `mailable()` to inspect both the rendered message and the original mailable's fields:
 
 ```rust
-mail.assert_queued_where::<OrderShipped>(|email| email.queue() == "mail" && email.delay() == 10.minutes());
+mail.assert_sent_where::<OrderShipped>(|sent| {
+    sent.has_to("taylor@laravel.com")
+        && sent.has_cc("sales@example.com")
+        && sent.subject() == "Your order has shipped"
+        && sent.html().is_some_and(|html| html.contains("Track your order"))
+        && sent.mailable().order.id == order.id
+});
 ```
 
-To test a mailable on its own, render it with `mail::render`, as in [Previewing mail](#previewing-mail), and check the `Email` it returns.
+For a queued email, the predicate can also verify which queue connection, queue name, and delay were configured via `connection()`, `queue()`, and `delay()`:
+
+```rust
+mail.assert_queued_where::<OrderShipped>(|queued| {
+    queued.connection() == "redis"
+        && queued.queue() == "mail"
+        && queued.delay() == 10.minutes()
+});
+```
+
+To test a mailable on its own without going through a route, render it with `mail::render` and inspect the returned `Email`:
+
+```rust
+let email = mail::render(OrderShipped::new(order)?)?;
+
+assert_eq!(email.subject(), "Your order has shipped");
+assert!(email.text().unwrap().contains("Order #42 is on its way."));
+```

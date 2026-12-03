@@ -7,7 +7,7 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
 use laravel::db::{
-    self, Connection, DatabaseManager, QueryInfo,
+    self, Connection, DatabaseManager, Driver, QueryError,
     sqlx::{self, Row, Sqlite},
 };
 
@@ -65,6 +65,25 @@ async fn captured_queries_borrow_values_and_connections_and_expand_lists_safely(
         Some(2)
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn borrowed_optional_query_captures_preserve_values_and_nulls() -> laravel::Result<()> {
+    let connection =
+        DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new("sqlite::memory:"))?;
+    let present = Some(String::from("abigail@example.com"));
+    let absent: Option<String> = None;
+
+    for value in [&present, &absent] {
+        assert_eq!(
+            db::query!(connection, "SELECT {value}")
+                .scalar::<Option<String>>()
+                .await?,
+            Some(value.clone())
+        );
+    }
+    assert_eq!(present.as_deref(), Some("abigail@example.com"));
     Ok(())
 }
 
@@ -127,7 +146,7 @@ async fn captured_transaction_queries_preserve_the_transaction_and_evaluate_the_
 #[tokio::test]
 async fn captured_queries_expose_driver_placeholders_and_redacted_bindings_to_guards() -> laravel::Result<()> {
     macro_rules! check_driver {
-        ($driver:ty, $url:literal, $sql:literal) => {{
+        ($driver:ty, $url:literal, $dialect:expr, $sql:literal) => {{
             let connection = DatabaseManager::new(&Database::default(), "/tmp")
                 .connect(ConnectionConfig::new($url))?
                 .typed::<$driver>()?;
@@ -135,6 +154,7 @@ async fn captured_queries_expose_driver_placeholders_and_redacted_bindings_to_gu
             connection.before_executing({
                 let observed = Arc::clone(&observed);
                 move |info| {
+                    assert_eq!(info.driver, $dialect);
                     assert_eq!(info.sql, $sql);
                     assert_eq!(info.bindings.len(), 4);
                     assert!(info.bindings.iter().all(|binding| binding.value.is_none()));
@@ -153,15 +173,28 @@ async fn captured_queries_expose_driver_placeholders_and_redacted_bindings_to_gu
         }};
     }
 
-    check_driver!(Sqlite, "sqlite::memory:", "SELECT ? IN (?, ?), ?");
+    check_driver!(Sqlite, "sqlite::memory:", Driver::Sqlite, "SELECT ? IN (?, ?), ?");
     #[cfg(feature = "database-postgres")]
     check_driver!(
         sqlx::Postgres,
         "postgres://localhost/unused",
+        Driver::Postgres,
         "SELECT $1 IN ($2, $3), $4"
     );
     #[cfg(feature = "database-mysql")]
-    check_driver!(sqlx::MySql, "mysql://localhost/unused", "SELECT ? IN (?, ?), ?");
+    check_driver!(
+        sqlx::MySql,
+        "mysql://localhost/unused",
+        Driver::MySql,
+        "SELECT ? IN (?, ?), ?"
+    );
+    #[cfg(feature = "database-mysql")]
+    check_driver!(
+        sqlx::MySql,
+        "mariadb://localhost/unused",
+        Driver::MariaDb,
+        "SELECT ? IN (?, ?), ?"
+    );
 
     Ok(())
 }
@@ -214,10 +247,44 @@ async fn query_errors_preserve_native_classification_and_binding_privacy() -> la
         .expect_err("duplicate key fails");
     assert!(error.is::<sqlx::Error>());
     assert!(db::is_unique_violation(&error));
+    assert!(!db::is_foreign_key_violation(&error));
+    assert!(!db::is_check_violation(&error));
     assert!(!db::is_lost_connection(&error));
-    let info = error
-        .downcast_ref::<QueryInfo>()
-        .expect("query context remains inspectable");
+
+    connection
+        .query("CREATE TABLE posts (user_id INTEGER REFERENCES users(id), rating INTEGER CHECK (rating > 0))")
+        .statement()
+        .await?;
+    let fk_error = connection
+        .query("INSERT INTO posts VALUES (?, ?)")
+        .bind(999)
+        .bind(5)
+        .insert()
+        .await
+        .expect_err("missing parent row fails");
+    assert!(db::is_foreign_key_violation(&fk_error));
+    assert!(!db::is_unique_violation(&fk_error));
+    assert!(!db::is_check_violation(&fk_error));
+
+    let check_error = connection
+        .query("INSERT INTO posts VALUES (?, ?)")
+        .bind(4)
+        .bind(0)
+        .insert()
+        .await
+        .expect_err("zero rating fails check constraint");
+    assert!(db::is_check_violation(&check_error));
+    assert!(!db::is_foreign_key_violation(&check_error));
+    assert!(!db::is_unique_violation(&check_error));
+    assert_eq!(
+        error.to_string(),
+        "UNIQUE constraint failed: users.id (Connection: on-demand, Driver: SQLite, SQL: INSERT INTO users VALUES (?, ?))"
+    );
+    assert_eq!(error.type_name(), std::any::type_name::<laravel::db::sqlx::Error>());
+    let info = &error
+        .downcast_ref::<QueryError>()
+        .expect("query context remains inspectable")
+        .query;
     assert_eq!(info.connection, "on-demand");
     assert_eq!(info.bindings.len(), 2);
     assert!(info.bindings.iter().all(|binding| binding.value.is_none()));
@@ -528,9 +595,9 @@ use super::postgres_proxy;
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callbacks() -> laravel::Result<()> {
-    let url = std::env::var("OMEGA_TEST_POSTGRES_URL")?;
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let proxy = postgres_proxy::PostgresProxy::new(&url).await?;
     let mut config = ConnectionConfig::new(proxy.url.clone());
     config.max_connections = 1;
@@ -539,8 +606,8 @@ async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callb
         .typed::<sqlx::Postgres>()?;
     connection
         .query(
-            "DROP TABLE IF EXISTS omega_canceled_finish;
-        CREATE TABLE omega_canceled_finish (value INTEGER)",
+            "DROP TABLE IF EXISTS laravel_canceled_finish;
+        CREATE TABLE laravel_canceled_finish (value INTEGER)",
         )
         .unprepared()
         .await?;
@@ -549,7 +616,7 @@ async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callb
         let mut parent = connection.begin().await?;
         parent.after_commit(notice(&log, "commit")).await?;
         parent
-            .query("INSERT INTO omega_canceled_finish VALUES (7)")
+            .query("INSERT INTO laravel_canceled_finish VALUES (7)")
             .insert()
             .await?;
         let child = parent.begin().await?;
@@ -580,13 +647,13 @@ async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callb
     assert!(log.lock().unwrap().is_empty());
     assert_eq!(
         connection
-            .query("SELECT COUNT(*) FROM omega_canceled_finish")
+            .query("SELECT COUNT(*) FROM laravel_canceled_finish")
             .scalar::<i64>()
             .await?,
         Some(0)
     );
     connection
-        .query("DROP TABLE omega_canceled_finish")
+        .query("DROP TABLE laravel_canceled_finish")
         .unprepared()
         .await?;
     connection.close().await;
@@ -620,10 +687,10 @@ fn observers_can_reenter_hook_registration_without_holding_framework_locks() -> 
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escape_mode() -> laravel::Result<()> {
     use sqlx::Postgres;
-    let mut config = ConnectionConfig::new(std::env::var("OMEGA_TEST_POSTGRES_URL")?)
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)
         .initialize("SET standard_conforming_strings = off")
         .initialize("SET TIME ZONE 'Asia/Tokyo'");
     config.max_connections = 1;
@@ -632,35 +699,35 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         .typed::<Postgres>()?;
     connection
         .query(
-            "DROP SEQUENCE IF EXISTS omega_disconnect_sequence CASCADE;
-        CREATE SEQUENCE omega_disconnect_sequence;
-        CREATE OR REPLACE FUNCTION omega_disconnect_once() RETURNS bigint LANGUAGE plpgsql AS $$
-        DECLARE attempt bigint; BEGIN attempt := nextval('omega_disconnect_sequence');
+            "DROP SEQUENCE IF EXISTS laravel_disconnect_sequence CASCADE;
+        CREATE SEQUENCE laravel_disconnect_sequence;
+        CREATE OR REPLACE FUNCTION laravel_disconnect_once() RETURNS bigint LANGUAGE plpgsql AS $$
+        DECLARE attempt bigint; BEGIN attempt := nextval('laravel_disconnect_sequence');
         IF attempt = 1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
         RETURN attempt; END $$",
         )
         .unprepared()
         .await?;
     let error = connection
-        .query("SELECT omega_disconnect_once()")
+        .query("SELECT laravel_disconnect_once()")
         .scalar::<i64>()
         .await
         .unwrap_err();
     assert!(db::is_lost_connection(&error));
     assert_eq!(
         connection
-            .query("SELECT last_value FROM omega_disconnect_sequence")
+            .query("SELECT last_value FROM laravel_disconnect_sequence")
             .scalar::<i64>()
             .await?,
         Some(1)
     );
     connection
-        .query("ALTER SEQUENCE omega_disconnect_sequence RESTART WITH 1")
+        .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
         .await?;
     assert_eq!(
         connection
-            .query("SELECT omega_disconnect_once() + $1")
+            .query("SELECT laravel_disconnect_once() + $1")
             .bind(7_i64)
             .retry_on_lost_connection()
             .scalar::<i64>()
@@ -690,11 +757,11 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         Some(bytes)
     );
     connection
-        .query("ALTER SEQUENCE omega_disconnect_sequence RESTART WITH 1")
+        .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
         .await?;
     let mut cursor = connection
-        .query("SELECT omega_disconnect_once()")
+        .query("SELECT laravel_disconnect_once()")
         .retry_on_lost_connection()
         .cursor();
     assert!(cursor.try_next().await.is_err());
@@ -702,18 +769,18 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
     drop(cursor);
     assert_eq!(
         connection
-            .query("SELECT last_value FROM omega_disconnect_sequence")
+            .query("SELECT last_value FROM laravel_disconnect_sequence")
             .scalar::<i64>()
             .await?,
         Some(1)
     );
     connection
-        .query("ALTER SEQUENCE omega_disconnect_sequence RESTART WITH 1")
+        .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
         .await?;
     let mut tx = connection.begin().await?;
     assert!(
-        tx.query("SELECT omega_disconnect_once()")
+        tx.query("SELECT laravel_disconnect_once()")
             .retry_on_lost_connection()
             .select()
             .await
@@ -722,13 +789,13 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
     tx.rollback().await?;
     assert_eq!(
         connection
-            .query("SELECT last_value FROM omega_disconnect_sequence")
+            .query("SELECT last_value FROM laravel_disconnect_sequence")
             .scalar::<i64>()
             .await?,
         Some(1)
     );
     connection
-        .query("DROP FUNCTION omega_disconnect_once(); DROP SEQUENCE omega_disconnect_sequence")
+        .query("DROP FUNCTION laravel_disconnect_once(); DROP SEQUENCE laravel_disconnect_sequence")
         .unprepared()
         .await?;
     connection.close().await;
@@ -737,10 +804,10 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mode() -> laravel::Result<()> {
     use sqlx::MySql;
-    let config = ConnectionConfig::new(std::env::var("OMEGA_TEST_MYSQL_URL")?)
+    let config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?)
         .initialize("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'")
         .initialize("SET time_zone = '+09:00'");
     let connection = DatabaseManager::new(&Database::default(), "/tmp")
@@ -748,14 +815,14 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
         .typed::<MySql>()?;
     connection
         .query(
-            "DROP PROCEDURE IF EXISTS omega_result_groups;
-        CREATE PROCEDURE omega_result_groups(IN value INTEGER) BEGIN
+            "DROP PROCEDURE IF EXISTS laravel_result_groups;
+        CREATE PROCEDURE laravel_result_groups(IN value INTEGER) BEGIN
         SELECT value AS result; SELECT value + 3 AS result; END",
         )
         .unprepared()
         .await?;
     let sets = connection
-        .query("CALL omega_result_groups(?)")
+        .query("CALL laravel_result_groups(?)")
         .bind(8_i32)
         .use_write_connection()
         .select_result_sets()
@@ -783,9 +850,9 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
     );
     connection
         .query(
-            "DROP TABLE IF EXISTS omega_collated;
-        CREATE TABLE omega_collated (name VARCHAR(255) COLLATE utf8mb4_unicode_ci);
-        INSERT INTO omega_collated VALUES ('Taylor')",
+            "DROP TABLE IF EXISTS laravel_collated;
+        CREATE TABLE laravel_collated (name VARCHAR(255) COLLATE utf8mb4_unicode_ci);
+        INSERT INTO laravel_collated VALUES ('Taylor')",
         )
         .unprepared()
         .await?;
@@ -793,7 +860,7 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
     assert_eq!(
         connection
             .query(sqlx::AssertSqlSafe(format!(
-                "SELECT name FROM omega_collated WHERE name = {}",
+                "SELECT name FROM laravel_collated WHERE name = {}",
                 literal.as_str()
             )))
             .scalar::<String>()
@@ -812,7 +879,7 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
         Some(bytes)
     );
     connection
-        .query("DROP PROCEDURE omega_result_groups; DROP TABLE omega_collated")
+        .query("DROP PROCEDURE laravel_result_groups; DROP TABLE laravel_collated")
         .unprepared()
         .await?;
     connection.close().await;
@@ -821,10 +888,10 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() -> laravel::Result<()> {
     use sqlx::Postgres;
-    let url = std::env::var("OMEGA_TEST_POSTGRES_URL")?;
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
     let mut config = ConnectionConfig::new(url.clone());
     config.max_connections = 1;
@@ -853,7 +920,7 @@ async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() ->
         .connect(ConnectionConfig::new(url).initialize("SET default_transaction_read_only = on"))?
         .typed::<Postgres>()?;
     let error = read_only
-        .query("CREATE TEMPORARY TABLE omega_read_only (id integer)")
+        .query("CREATE TEMPORARY TABLE laravel_read_only (id integer)")
         .statement()
         .await
         .unwrap_err();
@@ -867,11 +934,11 @@ async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() ->
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_queries_waiting_for_a_connection_survive_another_querys_lost_connection() -> laravel::Result<()> {
     use sqlx::Postgres;
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
-    let mut config = ConnectionConfig::new(std::env::var("OMEGA_TEST_POSTGRES_URL")?);
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
     config.max_connections = 1;
     let connection = manager.connect(config)?.typed::<Postgres>()?;
 
@@ -890,13 +957,46 @@ async fn postgres_queries_waiting_for_a_connection_survive_another_querys_lost_c
     Ok(())
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_reports_the_idle_timeout_that_ended_a_transaction() -> laravel::Result<()> {
+    use sqlx::Postgres;
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(config)?
+        .typed::<Postgres>()?;
+
+    let error = connection
+        .transaction(async |tx| {
+            tx.query("SET LOCAL idle_in_transaction_session_timeout = '50ms'")
+                .statement()
+                .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tx.query("SELECT 1").select().await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+
+    assert!(db::is_lost_connection(&error), "{error:?}");
+    assert!(
+        format!("{error:#}").contains("idle-in-transaction timeout"),
+        "the error names the server's reason, not the rollback's broken socket: {error:#}"
+    );
+    assert_eq!(connection.query("SELECT 1").scalar::<i32>().await?, Some(1));
+    connection.close().await;
+    Ok(())
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_treats_a_read_only_or_unavailable_server_as_a_lost_connection() -> laravel::Result<()> {
     use sqlx::MySql;
     let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(ConnectionConfig::new(std::env::var("OMEGA_TEST_MYSQL_URL")?))?
+        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?))?
         .typed::<MySql>()?;
     let signal = async |number: u16, message: &str| {
         connection
@@ -922,6 +1022,80 @@ async fn mysql_treats_a_read_only_or_unavailable_server_as_a_lost_connection() -
     )
     .await;
     assert!(!db::is_lost_connection(&secure_file), "{secure_file}");
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_reuses_a_connection_between_queries_and_transactions_without_pinging_it() -> laravel::Result<()> {
+    use sqlx::{MySql, Row};
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(config)?
+        .typed::<MySql>()?;
+    // MySQL counts the pings each connection receives in `Com_admin_commands`.
+    let pings = async || -> laravel::Result<u64> {
+        let row = connection
+            .query("SHOW SESSION STATUS LIKE 'Com_admin_commands'")
+            .select_one()
+            .await?
+            .expect("MySQL reports the counter");
+        Ok(row.try_get::<String, _>(1)?.parse().expect("the counter is a number"))
+    };
+
+    let before = pings().await?;
+    connection
+        .transaction(async |tx| {
+            tx.query("SELECT 1").scalar::<i64>().await?;
+            Ok(())
+        })
+        .await?;
+    let after = pings().await?;
+    assert_eq!(
+        after - before,
+        0,
+        "queries and committed transactions reuse the connection as is"
+    );
+
+    // A dropped transaction only queues its rollback, so SQLx's ping on check-in sends it.
+    drop(connection.begin().await?);
+    assert_eq!(pings().await? - after, 1);
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_does_not_reuse_a_connection_whose_query_was_cancelled() -> laravel::Result<()> {
+    use sqlx::MySql;
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(config)?
+        .typed::<MySql>()?;
+    assert_eq!(connection.query("SELECT 1").scalar::<i64>().await?, Some(1));
+
+    for attempt in 0..20_i64 {
+        // Polled once, the query sends its prepare and stops before reading the response, which MySQL's
+        // driver doesn't track, so a connection reused as is would read it as the next query's reply.
+        tokio::select! {
+            biased;
+            _ = connection
+                .query(sqlx::AssertSqlSafe(format!("SELECT ? AS a, 'b' AS b, 'c' AS c, {attempt} AS d")))
+                .bind(attempt)
+                .select() => {}
+            () = std::future::ready(()) => {}
+        }
+
+        assert_eq!(
+            connection.query("SELECT ?").bind(attempt).scalar::<i64>().await?,
+            Some(attempt)
+        );
+    }
     connection.close().await;
     Ok(())
 }

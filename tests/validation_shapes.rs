@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::http::Json;
+use laravel::http::client::Attachment;
+use laravel::http::{Json, UploadedFile};
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
-use laravel::validation::{Field, Rule, RuleError, Rules, Valid, Validate, ValidationRule};
+use laravel::validation::{Rule, Rules, Valid, Validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,12 +28,13 @@ async fn collection_shapes_match_classic_error_maps_and_unexpected_key_messages(
             "required_keys" => Rule::required_keys(keys),
             _ => unreachable!(),
         };
+        let rule = match fixture["message"].as_str() {
+            Some(message) => rule.message(message),
+            None => rule,
+        };
         let mut rules = Rules::new().field("value", [rule]).label("value", "Preferences");
         if fixture["nullable"] == true {
             rules = rules.nullable("value");
-        }
-        if let Some(message) = fixture["message"].as_str() {
-            rules = rules.message("value", name, message);
         }
         assert_eq!(errors(&rules, &fixture["input"]).await, fixture["errors"], "{fixture}");
     }
@@ -60,10 +60,10 @@ struct Tags {
     #[validate(
         bail,
         list,
-        min_items = 1,
-        max_items = 3,
+        min_items(1),
+        max_items(3),
         label = "tags",
-        each(required, label = "tag")
+        each(required).label("tag")
     )]
     tags: Vec<String>,
     #[serde(default)]
@@ -82,13 +82,9 @@ struct LiteralKeys {
 struct Group {
     #[serde(alias = "settings")]
     #[validate(
-        allowed_keys("theme", "locale"),
-        required_keys("theme"),
+        allowed_keys("theme", "locale").message("Group :position rejects :unexpected. Allowed: :values."),
+        required_keys("theme").message("Group :position needs :values."),
         label = "preferences",
-        messages(
-            allowed_keys = "Group :position rejects :unexpected. Allowed: :values.",
-            required_keys = "Group :position needs :values."
-        )
     )]
     preferences: Option<BTreeMap<String, Value>>,
 }
@@ -103,7 +99,7 @@ struct Groups {
 #[derive(Deserialize, Serialize, Validate)]
 #[validate(anyone)]
 struct Buckets {
-    #[validate(each(list, label = "bucket", messages(list = "Bucket :position must be a list.")))]
+    #[validate(each(list.message("Bucket :position must be a list.")).label("bucket"))]
     buckets: Vec<Vec<Option<String>>>,
 }
 
@@ -120,6 +116,32 @@ struct UserInput {
     user: User,
 }
 
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct Gallery {
+    #[validate(required, min_items(2), max_items(3), image)]
+    photos: Vec<UploadedFile>,
+}
+
+#[derive(Deserialize, Validate)]
+struct Line {
+    #[validate(required, max_length(3))]
+    sku: String,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct Catalog {
+    #[serde(default)]
+    lines: BTreeMap<String, Line>,
+    #[serde(default)]
+    #[validate(each(max_length(5)))]
+    labels: HashMap<String, String>,
+    #[serde(default)]
+    #[validate(each(image))]
+    documents: BTreeMap<String, UploadedFile>,
+}
+
 fn app() -> Application {
     Application::configure()
         .replace_env(Env::default())
@@ -131,6 +153,18 @@ fn app() -> Application {
                 route.post("/groups", |Valid(input): Valid<Groups>| async { Json(input) });
                 route.post("/buckets", |Valid(input): Valid<Buckets>| async { Json(input) });
                 route.post("/users", |Valid(input): Valid<UserInput>| async { Json(input) });
+                route.post("/catalog", |Valid(input): Valid<Catalog>| async move {
+                    let documents: Vec<_> = input
+                        .documents
+                        .iter()
+                        .map(|(key, file)| format!("{key}={}", file.client_name()))
+                        .collect();
+                    let skus: Vec<_> = input.lines.values().map(|line| line.sku.as_str()).collect();
+                    format!("{} {} {}", skus.join(","), input.labels.len(), documents.join(","))
+                });
+                route.post("/gallery", |Valid(input): Valid<Gallery>| async move {
+                    input.photos.len().to_string()
+                });
             });
         })
         .create()
@@ -339,38 +373,17 @@ async fn empty_manual_parameters_and_numeric_keys_preserve_literal_key_semantics
     assert_eq!(errors(&list, &dense).await, json!({}));
 }
 
-struct Probe(Arc<AtomicUsize>);
-
-impl ValidationRule for Probe {
-    async fn validate(&self, _: &Field<'_>) -> Result<(), RuleError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 #[tokio::test]
-async fn shape_rules_are_ordinary_and_bail_stops_children_without_stopping_other_fields() {
+async fn shape_rules_are_ordinary() {
     for (rule, value) in [
         (Rule::list(), json!({"7": "value"})),
         (Rule::allowed_keys(["0"]), json!(["a", "b"])),
         (Rule::required_keys(["1"]), json!(["a"])),
     ] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe = || Rule::custom(Probe(calls.clone()));
-        let rules = Rules::new()
-            .field("value", [rule.clone(), probe(), Rule::bail()])
-            .each_value("value", [probe()])
-            .field("other", [probe()]);
         assert_ne!(
-            errors(&rules, &json!({"value": value, "other": "valid"})).await,
+            errors(Rules::new().field("value", [rule.clone()]), json!({"value": value})).await,
             json!({})
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let rules = Rules::new()
-            .field("value", [rule.clone(), probe()])
-            .each_value("value", [probe()]);
-        assert_ne!(errors(&rules, &json!({"value": value})).await, json!({}));
-        assert_eq!(calls.load(Ordering::SeqCst), 2 + value.as_array().map_or(1, Vec::len));
         let rules = Rules::new().field("value", [rule.clone()]).nullable("value");
         for input in [json!({}), json!({"value": null}), json!({"value": ""})] {
             assert_eq!(errors(&rules, &input).await, json!({}));
@@ -381,4 +394,61 @@ async fn shape_rules_are_ordinary_and_bail_stops_children_without_stopping_other
             json!({"value": ["The value field is required."]})
         );
     }
+}
+
+#[tokio::test]
+async fn item_counts_apply_to_a_list_of_uploaded_files() {
+    let app = app();
+    let upload = |count: usize| {
+        (0..count).fold(app.post("/api/gallery"), |request, index| {
+            request.attach(
+                "photos[]",
+                Attachment::from_data(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), format!("{index}.png")),
+            )
+        })
+    };
+
+    upload(1)
+        .await
+        .assert_status(422)
+        .assert_json(json!({"errors": {"photos": ["The photos field must have at least 2 items."]}}));
+    upload(2).await.assert_ok().assert_see("2");
+    upload(4)
+        .await
+        .assert_status(422)
+        .assert_json(json!({"errors": {"photos": ["The photos field must not have more than 3 items."]}}));
+}
+
+#[tokio::test]
+async fn map_fields_check_the_rules_of_every_entry() {
+    let app = app();
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    app.post("/api/catalog")
+        .json(json!({"lines": {"a": {"sku": "toolong"}, "b": {"sku": "ok"}, "0": {}}}))
+        .await
+        .assert_status(422)
+        .assert_json(json!({"errors": {
+            "lines.a.sku": ["The lines.a.sku field must not be greater than 3 characters."],
+            "lines.0.sku": ["The lines.0.sku field is required."],
+        }}));
+    app.post("/api/catalog")
+        .form([("labels[home]", "toolong"), ("labels[work]", "desk")])
+        .await
+        .assert_status(422)
+        .assert_json(json!({"errors": {
+            "labels.home": ["The labels.home field must not be greater than 5 characters."],
+        }}));
+    app.post("/api/catalog")
+        .attach("documents[passport]", Attachment::from_data(PNG, "passport.png"))
+        .attach("documents[license]", Attachment::from_data("Just text", "license.png"))
+        .await
+        .assert_status(422)
+        .assert_json(json!({"errors": {"documents.license": ["The documents.license field must be an image."]}}));
+    app.post("/api/catalog")
+        .form([("lines[a][sku]", "abc"), ("labels[home]", "desk")])
+        .attach("documents[passport]", Attachment::from_data(PNG, "passport.png"))
+        .await
+        .assert_ok()
+        .assert_see("abc 1 passport=passport.png");
 }

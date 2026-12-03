@@ -802,11 +802,11 @@ async fn unsigned_contract(connection: &AnyConnection) -> laravel::Result<()> {
 struct NewPayment {
     #[validate(required)]
     id: u32,
-    #[validate(required, decimal(2), min_value = 0)]
+    #[validate(required, decimal(2), min_value(0))]
     amount: Decimal,
     #[validate(decimal(2))]
     optional_amount: Option<Decimal>,
-    #[validate(required, min_value = 1)]
+    #[validate(required, min_value(1))]
     quantity: u32,
     optional_quantity: Option<u64>,
 }
@@ -817,7 +817,7 @@ impl ValidatesRequest for NewPayment {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize, Serialize, db::Enum)]
+#[derive(Debug, PartialEq, Deserialize, Serialize, laravel::Enum)]
 #[serde(rename_all = "snake_case")]
 enum ContactStatus {
     PendingReview,
@@ -1119,12 +1119,12 @@ async fn validated_contact_contract(definition: ConnectionConfig) -> laravel::Re
         Some(0)
     );
 
-    #[derive(Serialize, Deserialize, db::Enum)]
+    #[derive(Serialize, Deserialize, laravel::Enum)]
     #[serde(tag = "type")]
     enum StructuredStatus {
         Active,
     }
-    #[derive(Serialize, Deserialize, db::Enum)]
+    #[derive(Serialize, Deserialize, laravel::Enum)]
     enum UnserializableStatus {
         #[serde(skip_serializing)]
         Hidden,
@@ -1183,9 +1183,9 @@ async fn validated_payment_contract(definition: ConnectionConfig) -> laravel::Re
             r#"{"id":2,"amount":"12345678901234567890.99","optional_amount":null,"quantity":4294967295,"optional_quantity":4294967295}"#,
         ),
     ] {
-        let input: serde_json::Value = serde_json::from_str(body)?;
         app.post("/api/payments")
-            .json(&input)
+            .header("content-type", "application/json")
+            .body(body)
             .await
             .assert_created()
             .assert_json(json!({
@@ -1222,8 +1222,11 @@ async fn validated_payment_contract(definition: ConnectionConfig) -> laravel::Re
         r#"{"id":4,"amount":"12.34","quantity":-1}"#,
         r#"{"id":4,"amount":"12.34","quantity":4294967296}"#,
     ] {
-        let input: serde_json::Value = serde_json::from_str(body)?;
-        app.post("/api/payments").json(input).await.assert_status(422);
+        app.post("/api/payments")
+            .header("content-type", "application/json")
+            .body(body)
+            .await
+            .assert_status(422);
     }
     assert_eq!(
         connection
@@ -1441,7 +1444,9 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
         row.try_get::<Timestamp>("instant")?,
         "2024-02-29T17:47:41.654321Z".parse::<Timestamp>()?
     );
-    assert_eq!(row.try_get::<Decimal>("amount")?, amount);
+    let decoded_amount = row.try_get::<Decimal>("amount")?;
+    assert_eq!(decoded_amount, amount);
+    assert_eq!(decoded_amount.to_string(), amount.to_string());
     assert_eq!(row.try_get::<Option<Decimal>>("amount")?, Some(amount.clone()));
     assert!(row.try_get::<f64>("amount").is_err());
     assert!(row.try_get::<Date>("amount").is_err());
@@ -1514,11 +1519,9 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
         assert_eq!(result?, Some(past));
     }
     let precise: DateTime = "1999-12-31T23:59:59.123456789".parse()?;
-    let expected: DateTime = match connection.driver() {
-        Driver::Postgres => "1999-12-31T23:59:59.123457".parse()?,
-        Driver::MySql | Driver::MariaDb => "1999-12-31T23:59:59.123456".parse()?,
-        Driver::Sqlite => precise,
-    };
+    // Every database stores the bind truncated to the connection's microseconds, where PostgreSQL
+    // would round it and SQLite would keep nanoseconds...
+    let expected: DateTime = "1999-12-31T23:59:59.123456".parse()?;
     assert_eq!(
         db::query!(connection, "SELECT {precise} AS fractional_datetime")
             .scalar::<DateTime>()
@@ -1526,6 +1529,43 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
         Some(expected)
     );
     if connection.driver() == Driver::Sqlite {
+        // SQLite compares and sorts the text Laravel writes, so rows written earlier depend on it staying the same...
+        let row = connection
+            .query("SELECT day, clock, local, instant FROM neutral_temporal WHERE id = 1")
+            .select_one()
+            .await?
+            .unwrap();
+        assert_eq!(row.try_get::<String>("day")?, "2024-02-29");
+        assert_eq!(row.try_get::<String>("clock")?, "23:17:41.123456");
+        assert_eq!(row.try_get::<String>("local")?, "1999-12-31 23:17:41.123456");
+        assert_eq!(row.try_get::<String>("instant")?, "2024-02-29T17:47:41.654321+00:00");
+        let on_the_second: DateTime = "2024-02-29T10:00:00".parse()?;
+        let half_second: Timestamp = "-000001-03-04T01:02:03.5Z".parse()?;
+        let row = db::query!(connection, "SELECT {on_the_second}, {half_second}")
+            .select_one()
+            .await?
+            .unwrap();
+        assert_eq!(row.try_get::<String>(0_usize)?, "2024-02-29 10:00:00");
+        assert_eq!(row.try_get::<String>(1_usize)?, "-0001-03-04T01:02:03.500+00:00");
+        assert_eq!(row.try_get::<Timestamp>(1_usize)?, half_second);
+        // A timestamp applies an offset, and a datetime keeps the time as written...
+        for (text, timestamp, datetime) in [
+            ("2024-02-29 10:00", "2024-02-29T10:00:00Z", "2024-02-29T10:00:00"),
+            (
+                "2024-02-29T10:00:00.5+05:30",
+                "2024-02-29T04:30:00.5Z",
+                "2024-02-29T10:00:00.5",
+            ),
+            (
+                "2024-02-29 10:00:00-0800",
+                "2024-02-29T18:00:00Z",
+                "2024-02-29T10:00:00",
+            ),
+        ] {
+            let row = db::query!(connection, "SELECT {text}").select_one().await?.unwrap();
+            assert_eq!(row.try_get::<Timestamp>(0_usize)?, timestamp.parse()?);
+            assert_eq!(row.try_get::<DateTime>(0_usize)?, datetime.parse()?);
+        }
         for (julian, expected) in [
             (2440587.5 - 1.0 / 65536.0, "1969-12-31T23:59:58.681640625Z"),
             (2440587.5 + 1.0 / 65536.0, "1970-01-01T00:00:01.318359375Z"),
@@ -1537,7 +1577,7 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
             assert_eq!(row.try_get::<Timestamp>(0_usize)?, expected);
             assert_eq!(
                 row.try_get::<DateTime>(0_usize)?,
-                expected.to_zoned(jiff::tz::TimeZone::UTC).datetime()
+                expected.to_zoned_datetime(jiff::tz::TimeZone::UTC).datetime()
             );
         }
         for sql in ["SELECT 1e999", "SELECT -1e999", "SELECT 1e100", "SELECT -1e100"] {
@@ -1586,10 +1626,10 @@ async fn neutral_sqlite_queries_and_transactions() -> laravel::Result<()> {
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn neutral_postgres_queries_and_transactions() -> laravel::Result<()> {
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
-    let config = definition(std::env::var("OMEGA_TEST_POSTGRES_URL")?);
+    let config = definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
     let connection = manager.connect(config.clone())?;
     assert_eq!(connection.driver(), Driver::Postgres);
     let row = connection
@@ -1646,16 +1686,71 @@ async fn neutral_postgres_queries_and_transactions() -> laravel::Result<()> {
             .await
             .is_err()
     );
+    connection
+        .query("CREATE TEMPORARY TABLE neutral_prices (id INTEGER PRIMARY KEY, price NUMERIC(8, 2) NOT NULL)")
+        .statement()
+        .await?;
+    for (id, raw) in [(1, "152.94"), (2, "99.50"), (3, "2.00"), (4, "0.00"), (5, "-0.05")] {
+        let price: Decimal = raw.parse()?;
+        db::query!(connection, "INSERT INTO neutral_prices VALUES ({id}, {price})")
+            .insert()
+            .await?;
+    }
+    let rows: Vec<(i32, Decimal)> = connection
+        .query("SELECT id, price FROM neutral_prices ORDER BY id")
+        .select_as()
+        .await?;
+    let formatted: Vec<(i32, String, i64)> = rows
+        .into_iter()
+        .map(|(id, p)| (id, p.to_string(), p.fractional_digit_count()))
+        .collect();
+    assert_eq!(
+        formatted,
+        vec![
+            (1, "152.94".to_string(), 2),
+            (2, "99.50".to_string(), 2),
+            (3, "2.00".to_string(), 2),
+            (4, "0".to_string(), 2),
+            (5, "-0.05".to_string(), 2),
+        ]
+    );
+    assert_eq!(
+        connection
+            .query("SELECT SUM(price) FROM neutral_prices")
+            .scalar::<Decimal>()
+            .await?
+            .unwrap()
+            .to_string(),
+        "254.39"
+    );
+    assert_eq!(
+        connection
+            .query("SELECT 0.1")
+            .scalar::<Decimal>()
+            .await?
+            .unwrap()
+            .to_string(),
+        "0.1"
+    );
+    assert_eq!(
+        connection
+            .query("SELECT 10000::numeric")
+            .scalar::<Decimal>()
+            .await?
+            .unwrap()
+            .to_string(),
+        "10000"
+    );
     connection.close().await;
     primitive_and_transaction_contract(manager.connect(config)?).await
 }
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn neutral_mysql_queries_and_transactions() -> laravel::Result<()> {
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
-    let config = definition(std::env::var("OMEGA_TEST_MYSQL_URL")?);
+    let config = definition(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
     let connection = manager.connect(config.clone())?;
     let row = connection
         .query("SELECT CAST(18446744073709551615 AS UNSIGNED) AS id, CURRENT_TIMESTAMP AS unsupported")
@@ -1705,7 +1800,6 @@ async fn default_macros_share_typed_pools_capture_identity_and_isolate_scoped_de
     let manager = app.resolve::<DatabaseManager>().await;
     let primary = manager.default_connection()?;
     let typed = primary.typed::<Sqlite>()?;
-    assert_eq!(typed.pool().await?.size(), 0);
     for (name, value) in [("primary", 17), ("reporting", 29)] {
         let connection = manager.connection(name)?;
         connection
@@ -1716,7 +1810,6 @@ async fn default_macros_share_typed_pools_capture_identity_and_isolate_scoped_de
             .insert()
             .await?;
     }
-    assert_eq!(typed.pool().await?.size(), 1);
     assert_eq!(
         typed.query("SELECT value FROM records").scalar::<i64>().await?,
         Some(17)

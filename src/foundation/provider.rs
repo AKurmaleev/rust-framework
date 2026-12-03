@@ -9,24 +9,24 @@ use crate::config::{Config, Env};
 use crate::container::{Container, Registrar};
 use crate::error::Result;
 
-/// Adds services, config, routes and middleware to an application. A
-/// service provider is a package's entry point. An application needs no
-/// provider of its own, because its builder has callbacks for the same registrations, such as
-/// [`with_services`](super::ApplicationBuilder::with_services) and
-/// [`booted`](super::ApplicationBuilder::booted), which run after every
-/// provider's.
+/// Adds services, config, routes, and middleware to an application.
 ///
-/// Every method is optional, and each runs for every provider in the
-/// order the providers were added, after the framework's internal providers.
-/// When the application is created:
+/// A service provider is a package's entry point. An application needs no provider of its own,
+/// because its builder has callbacks for the same registrations, such as
+/// [`with_services`](super::ApplicationBuilder::with_services) and
+/// [`booted`](super::ApplicationBuilder::booted). Those callbacks run after every provider's
+/// hooks.
+///
+/// Every method is optional. Each method runs for every provider, in the order the providers
+/// were added, after the framework's internal providers. When the application is created:
 ///
 /// 1. `config` sets the provider's config defaults.
-/// 2. The application's config files replace what they need.
-/// 3. `register` declares services, routes, views and other definitions with
-///    the final config, before the application's registration callbacks.
+/// 2. The application's config files replace the values they need.
+/// 3. `register` declares services, routes, views, and other definitions with the final
+///    config, before the application's registration callbacks run.
 ///
-/// When the application boots, `boot` runs. Services are built the first time
-/// they're resolved.
+/// When the application boots, `boot` runs. Services are built the first time something
+/// resolves them.
 ///
 /// ```
 /// use laravel::config::{Config, Env};
@@ -64,26 +64,29 @@ use crate::error::Result;
 /// }
 /// ```
 pub trait ServiceProvider: Send + Sync + 'static {
-    /// Set the defaults of the provider's config sections, usually read
-    /// from the environment. The application's config files run after
-    /// every provider's, so they can replace them.
+    /// Set the defaults of the provider's config sections, usually read from the environment.
+    ///
+    /// The application's config files run after every provider's `config` hook, so they can replace
+    /// these defaults.
     fn config(&self, config: &mut Config, env: &Env) {
         let _ = (config, env);
     }
 
-    /// Declare services and configure the application's subsystem builders
-    /// through [`Registrar`]. The configuration is final, but services aren't built
-    /// yet, so resolve dependencies in factories rather than in this hook.
-    /// Application callbacks run after every provider and can override registrations.
+    /// Declare services and configure the application's subsystem builders through [`Registrar`].
+    ///
+    /// The configuration is final, but services aren't built yet, so resolve dependencies in
+    /// factories rather than in this hook. The application's callbacks run after every provider's
+    /// `register` hook and can override its registrations.
     fn register(&self, app: &mut Registrar) {
         let _ = app;
     }
 
-    /// Validate services and initialize integrations when the application
-    /// boots, once every provider has registered. Resolving a service builds
-    /// it, if it isn't built yet. Services are shared, so configure them in their
-    /// factories, not by mutating them here. The application's `booted`
-    /// callbacks run after every provider's.
+    /// Validate services and initialize integrations when the application boots.
+    ///
+    /// The hook runs once every provider has registered. Resolving a service here builds the
+    /// service if it isn't built yet. Services are shared, so configure them in their factories
+    /// rather than by mutating them here. The application's `booted` callbacks run after every
+    /// provider's `boot` hook.
     ///
     /// ```
     /// use laravel::container::Container;
@@ -138,8 +141,9 @@ pub struct Provider {
     pub(crate) provider: Arc<dyn AnyProvider>,
 }
 
-/// The application's service providers, in the order they run. Packages'
-/// providers usually come first, then any of the application's own.
+/// The application's service providers, in the order they run.
+///
+/// Package providers usually come first, followed by any providers of the application's own.
 ///
 /// ```
 /// use laravel::foundation::ServiceProvider;
@@ -162,20 +166,29 @@ pub struct Providers(Vec<Provider>);
 pub(super) fn framework() -> Providers {
     let mut providers = Providers::default();
     providers.add(super::commands::ConsoleServiceProvider);
-    providers.add(crate::view::ViewServiceProvider);
+    providers.add(super::providers::ViewServiceProvider);
     #[cfg(feature = "database")]
     providers.add(crate::db::DatabaseServiceProvider);
+    #[cfg(feature = "database")]
+    providers.add(crate::session::database::DatabaseSessionServiceProvider);
     #[cfg(feature = "redis")]
-    providers.add(crate::redis::RedisServiceProvider);
+    providers.add(RedisServiceProvider);
     providers.add(crate::cache::CacheServiceProvider);
     providers.add(crate::feature::FeatureServiceProvider);
-    providers.add(crate::storage::web::StorageServiceProvider);
-    providers.add(crate::http::client::ClientServiceProvider);
+    #[cfg(feature = "search")]
+    providers.add(crate::search::SearchServiceProvider);
+    providers.add(super::providers::StorageServiceProvider);
+    providers.add(super::providers::ClientServiceProvider);
+    providers.add(super::providers::AuthServiceProvider);
+    providers.add(super::providers::EventsServiceProvider);
+    providers.add(super::providers::NotificationsServiceProvider);
+    providers.add(super::providers::WorkflowServiceProvider);
+    providers.add(super::providers::ScheduleServiceProvider);
     providers
 }
 
 impl Providers {
-    /// Add a provider, after those already added.
+    /// Add a provider after the providers already added.
     pub fn add<P: ServiceProvider>(&mut self, provider: P) -> &mut Self {
         self.0.push(Provider {
             name: type_name::<P>(),
@@ -204,13 +217,23 @@ impl fmt::Debug for Providers {
     }
 }
 
+#[cfg(feature = "redis")]
+struct RedisServiceProvider;
+
+#[cfg(feature = "redis")]
+impl ServiceProvider for RedisServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        app.instance(crate::redis::RedisManager::new(&app.config().redis));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use super::*;
     use crate::Application;
-    use crate::console::{Console, clap};
+    use crate::console::{Console, ConsoleInternals as _, clap};
     use crate::container::Inject;
     use crate::testing::MakesConsoleRequests;
 
@@ -266,7 +289,11 @@ mod tests {
                 *origin.0.lock().unwrap(),
                 ["application", "first", "second", "package", "booted"]
             );
-            assert_eq!(app.routes().len(), 3);
+            assert_eq!(
+                app.routes().len(),
+                4,
+                "each provider's route and the workflow resume route"
+            );
             console.line("booted");
             Ok(())
         }
@@ -399,5 +426,38 @@ mod tests {
                 .assert_error_output_contains("FailingProvider")
                 .assert_error_output_contains("internal boot failed");
         }
+    }
+
+    #[derive(Clone)]
+    struct DiscoveredSection(&'static str);
+
+    inventory::submit! {
+        crate::config::__Registration {
+            crate_name: "app",
+            name: || "app::Discovered",
+            configure: |config, _env| { config.set(DiscoveredSection("discovered")); },
+        }
+    }
+
+    #[test]
+    fn app_sections_are_set_after_providers_and_before_config_files() {
+        struct Package;
+        impl ServiceProvider for Package {
+            fn config(&self, config: &mut Config, _env: &Env) {
+                config.set(DiscoveredSection("provider"));
+            }
+        }
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_providers(|providers| {
+                providers.add(Package);
+            })
+            .with_config(|config, _| {
+                assert_eq!(config.section::<DiscoveredSection>().0, "discovered");
+                config.section_mut::<DiscoveredSection>().0 = "config file";
+            })
+            .create();
+
+        assert_eq!(app.config().section::<DiscoveredSection>().0, "config file");
     }
 }

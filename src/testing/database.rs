@@ -7,18 +7,19 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::Application;
+use crate::db::identifier::{is_identifier_path, quote};
 use crate::db::sqlx::AssertSqlSafe;
-use crate::db::template::{is_identifier_path, quote};
 use crate::db::{AnyConnection, DatabaseManager, Driver};
+use crate::model::Model;
 use crate::numeric::Decimal;
 
 const SHOWN_ROWS: usize = 5;
 
-/// Asserts what a test left in the database, such as the rows a request inserted. Each method
-/// returns a [`DatabaseAssertion`] to await.
+/// Asserts what a test left in the database, such as the rows a request inserted.
 ///
-/// Each assertion reads the table when it's awaited, on the writer of the default
-/// connection or of the one named with [`DatabaseAssertion::connection`]:
+/// Each method returns a [`DatabaseAssertion`] to await. The assertion reads the table when you
+/// await it, on the writer of the default connection. To read another connection, name it with
+/// [`DatabaseAssertion::connection`]:
 ///
 /// ```no_run
 /// use laravel::testing::{InteractsWithDatabase, MakesHttpRequests};
@@ -34,20 +35,65 @@ const SHOWN_ROWS: usize = 5;
 /// # }
 /// ```
 ///
-/// The columns are a JSON object, or anything that serializes as one. Each value is
-/// compared with the column's value as the database writes it as text:
+/// [`assert_model_exists`](Self::assert_model_exists) and
+/// [`assert_model_missing`](Self::assert_model_missing) look up a model's row by its key, on the
+/// model's own connection:
+///
+/// ```no_run
+/// # use laravel::model::{Faker, IntoCreate, create, factory, model};
+/// # use laravel::testing::{InteractsWithDatabase, MakesHttpRequests};
+/// # #[model] pub struct Post { pub id: i64, pub title: String }
+/// # #[factory(Post)] pub struct PostFactory;
+/// # impl PostFactory { fn definition(fake: &mut Faker) -> impl IntoCreate<Post> { create!(Post { title: fake.sentence() }) } }
+/// # async fn test(app: laravel::Application) -> laravel::Result<()> {
+/// let post = Post::factory().create().await?;
+///
+/// app.delete(format!("/posts/{}", post.id)).await.assert_redirect();
+///
+/// app.assert_model_missing(&post).await;
+/// # Ok(()) }
+/// ```
+///
+/// The columns to match are a JSON object, or anything that serializes as one. The assertion
+/// compares each value with the column's value as the database writes it as text:
 ///
 /// - `null` matches SQL NULL.
-/// - A string matches exactly, so a date or timestamp is written in the database's own format.
+/// - A string matches exactly, so write a date or timestamp in the database's own format.
 /// - A number matches the same number, so `19.99` matches a decimal column's `19.990`.
-/// - A boolean matches `true`, `t`, or `1`, or `false`, `f`, or `0`.
+/// - `true` matches `true`, `t`, or `1`, and `false` matches `false`, `f`, or `0`.
 /// - An array or object matches the same JSON, in any key order and spacing.
 ///
 /// # Panics
 ///
-/// Each method panics when the table or a column isn't an identifier, or the columns aren't an object.
-/// Awaiting the assertion panics when it fails, or when the connection or table can't be read.
+/// Each method panics when the table or a column name isn't a valid identifier, or when the
+/// columns aren't an object. Awaiting the assertion panics when it fails, or when it can't read
+/// the connection or the table.
 pub trait InteractsWithDatabase {
+    /// Run a seeder in the test's transaction, so its rows roll back when the test ends.
+    ///
+    /// ```no_run
+    /// # use laravel::testing::InteractsWithDatabase;
+    /// # #[laravel::db::seeder] async fn posts() -> laravel::Result<()> { Ok(()) }
+    /// # async fn test(app: laravel::Application) {
+    /// app.seed(posts).await;
+    /// # }
+    /// ```
+    ///
+    /// The call is a seeding run of its own, so each [`#[seeder]`](macro@crate::db::seeder) that
+    /// the seeder calls runs at most once. Seeders that already ran don't run again, whether they
+    /// seeded the test's database through
+    /// [`seed_once`](crate::foundation::ApplicationBuilder::seed_once) or ran earlier in the test.
+    ///
+    /// # Panics
+    ///
+    /// Awaiting the returned future panics when the seeder fails, or when the application doesn't
+    /// [refresh the database](crate::foundation::ApplicationBuilder::refresh_database).
+    #[track_caller]
+    fn seed<S, F>(&self, seeder: S) -> impl Future<Output = ()> + Send + 'static
+    where
+        S: FnOnce() -> F + Send + 'static,
+        F: Future<Output = crate::Result<()>> + Send + 'static;
+
     /// Assert that the table has a row whose columns have the given values.
     #[track_caller]
     fn assert_database_has(&self, table: &str, columns: impl Serialize) -> DatabaseAssertion;
@@ -65,9 +111,35 @@ pub trait InteractsWithDatabase {
     fn assert_database_empty(&self, table: &str) -> DatabaseAssertion {
         self.assert_database_count(table, 0)
     }
+
+    /// Assert that the model's table, on the model's connection, has a row with the model's key.
+    #[track_caller]
+    fn assert_model_exists<M: Model>(&self, model: &M) -> DatabaseAssertion;
+
+    /// Assert that the model's table, on the model's connection, has no row with the model's key.
+    #[track_caller]
+    fn assert_model_missing<M: Model>(&self, model: &M) -> DatabaseAssertion;
 }
 
 impl InteractsWithDatabase for Application {
+    #[track_caller]
+    fn seed<S, F>(&self, seeder: S) -> impl Future<Output = ()> + Send + 'static
+    where
+        S: FnOnce() -> F + Send + 'static,
+        F: Future<Output = crate::Result<()>> + Send + 'static,
+    {
+        let application = self.clone();
+        let location = Location::caller();
+        async move {
+            let seeded = application
+                .scope(async move || crate::db::seeders::seed_test(&crate::db::manager(), Box::pin(seeder())).await)
+                .await;
+            if let Err(error) = seeded {
+                panic!("seeding the test's database failed: {error:#}\n\nat {location}");
+            }
+        }
+    }
+
     #[track_caller]
     fn assert_database_has(&self, table: &str, columns: impl Serialize) -> DatabaseAssertion {
         DatabaseAssertion::new(self, table, Expectation::Has(column_values(columns)))
@@ -82,14 +154,26 @@ impl InteractsWithDatabase for Application {
     fn assert_database_count(&self, table: &str, count: u64) -> DatabaseAssertion {
         DatabaseAssertion::new(self, table, Expectation::Count(count))
     }
+
+    #[track_caller]
+    fn assert_model_exists<M: Model>(&self, model: &M) -> DatabaseAssertion {
+        DatabaseAssertion::of_model(self, model, Expectation::Has)
+    }
+
+    #[track_caller]
+    fn assert_model_missing<M: Model>(&self, model: &M) -> DatabaseAssertion {
+        DatabaseAssertion::of_model(self, model, Expectation::Missing)
+    }
 }
 
-/// A database assertion, from [`InteractsWithDatabase`]. Await it to read the table and check it.
+/// A database assertion, from [`InteractsWithDatabase`].
+///
+/// Await the assertion to read the table and check it.
 ///
 /// # Panics
 ///
-/// Awaiting it panics when the assertion fails, showing what the table has, or when
-/// the connection or table can't be read.
+/// Awaiting the assertion panics when it fails, with a message that shows what the table has.
+/// It also panics when it can't read the connection or the table.
 #[derive(Debug)]
 #[must_use = "a database assertion does nothing unless awaited"]
 pub struct DatabaseAssertion {
@@ -123,6 +207,22 @@ impl DatabaseAssertion {
             table: table.to_owned(),
             expectation,
             location: Location::caller(),
+        }
+    }
+
+    /// An assertion on the row of `model`, found by its key.
+    #[track_caller]
+    fn of_model<M: Model>(
+        application: &Application,
+        model: &M,
+        expectation: fn(Map<String, Value>) -> Expectation,
+    ) -> Self {
+        let key = serde_json::to_value(M::META.key.get(model)).expect("a model's key serializes");
+        let columns = Map::from_iter([(M::META.key.name().to_owned(), key)]);
+        let assertion = Self::new(application, M::META.table, expectation(columns));
+        match connection_of(model) {
+            Some(connection) => assertion.connection(connection),
+            None => assertion,
         }
     }
 
@@ -269,6 +369,12 @@ fn column_values(columns: impl Serialize) -> Map<String, Value> {
     }
 
     columns
+}
+
+/// The connection that `model` was read from, or else the one its `#[model]` names. The model's
+/// own writes use the same connection.
+fn connection_of<M: Model>(model: &M) -> Option<String> {
+    model.__connection().name().or(M::META.connection).map(str::to_owned)
 }
 
 fn matching(row: &[Option<String>], columns: &Map<String, Value>) -> usize {

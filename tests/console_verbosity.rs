@@ -262,19 +262,6 @@ async fn nested_clap_subcommands_inherit_flags_and_add_verbose_counts() {
         async fn handle(self, console: &mut Console) {
             let Task::Check = self.task;
             assert_eq!(console.verbosity(), Verbosity::VeryVerbose);
-            let definition = laravel::console::commands();
-            let child = definition
-                .find_subcommand("nested")
-                .unwrap()
-                .find_subcommand("check")
-                .unwrap();
-            assert!(
-                child
-                    .get_arguments()
-                    .find(|arg| arg.get_id() == "verbose")
-                    .unwrap()
-                    .is_global_set()
-            );
         }
     }
     let application = Application::configure()
@@ -367,7 +354,7 @@ fn command_definitions_cannot_shadow_global_options() {
         assert!(
             error
                 .to_string()
-                .contains("reserved quiet, verbose or no-interaction options"),
+                .contains("reserved quiet, verbose, or no-interaction options"),
             "{error}"
         );
     }

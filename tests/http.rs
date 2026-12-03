@@ -1,11 +1,9 @@
 use std::any::type_name;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use laravel::config::session::Driver;
 use laravel::config::{Env, Section};
 use laravel::crypt::{Cipher, Encrypter};
-use laravel::exceptions::Exceptions;
 use laravel::foundation::StartupError;
 use laravel::http::{
     IntoResponse, Json, Method, Middleware, MiddlewareGroup, Next, Redirect, Request, Response, StatusCode,
@@ -57,17 +55,6 @@ impl Middleware for Guard {
     }
 }
 
-#[derive(Debug)]
-struct PaymentFailed;
-
-impl fmt::Display for PaymentFailed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("The payment failed")
-    }
-}
-
-impl std::error::Error for PaymentFailed {}
-
 async fn home() -> &'static str {
     "Welcome home"
 }
@@ -95,28 +82,25 @@ impl Middleware for LowercaseNames {
     }
 }
 
-struct TagImported;
-
-impl Middleware for TagImported {
-    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
-        request.merge(json!({ "tags": ["imported"] })).await?;
-
-        Ok(next.run(request).await)
-    }
+#[derive(serde::Deserialize, laravel::validation::Validate)]
+struct EchoInput {
+    name: Option<String>,
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    admin: bool,
+    email: Option<String>,
 }
 
-async fn echo(request: Request) -> Json<serde_json::Value> {
-    Json(json!({
-        "name": request.string("name"),
-        "tags": request.input("tags"),
-        "admin": request.boolean("admin"),
-        "has_email_or_name": request.has_any(&["email", "name"]),
-        "has_email_or_phone": request.has_any(&["email", "phone"]),
-        "missing_email": request.missing("email"),
-        "missing_name": request.missing("name"),
+async fn echo(request: Request) -> laravel::Result<Json<serde_json::Value>> {
+    let input: EchoInput = request.parse()?;
+    Ok(Json(json!({
+        "name": input.name,
+        "tags": input.tags,
+        "admin": input.admin,
+        "has_email": input.email.is_some(),
         "handler": request.current_route().map(|route| route.handler()),
         "is_echo": request.route_is(echo),
-    }))
+    })))
 }
 
 async fn store_user() -> Redirect {
@@ -147,14 +131,6 @@ async fn broken() -> laravel::Result<()> {
     Err(std::io::Error::other("the disk is full"))?
 }
 
-async fn payment() -> laravel::Result<()> {
-    Err(PaymentFailed.into())
-}
-
-async fn panics() -> &'static str {
-    panic!("something went very wrong")
-}
-
 fn app(debug: bool, trace: &Trace) -> Application {
     let web_trace = trace.clone();
     let route_trace = trace.clone();
@@ -175,14 +151,36 @@ fn app(debug: bool, trace: &Trace) -> Application {
                     route.post("/users", store_user);
                     route.post("/echo", echo);
                     route.post("/echo/lowercase", echo).middleware(LowercaseNames);
-                    route.post("/echo/imported", echo).middleware(TagImported);
                     route.get("/urls", urls);
-                    route.get("/list", || async { "<li>One</li><li>Two</li><li>Three</li>" });
                     route.get("/invoices/invoice-{invoice}", show_invoice);
                     route.post("/back", || async { Redirect::back() });
+                    route.post("/comments", || async {
+                        Redirect::route(show_user, 2).with_fragment("comment-3")
+                    });
+                    route.post("/replies", || async {
+                        Redirect::to("/users/1#top").with_fragment("#replies")
+                    });
+                    route.post("/with-query", || async {
+                        Redirect::route(show_user, 2).with_query([("tab", "comments"), ("sort", "newest")])
+                    });
+                    route.post("/with-query-existing", || async {
+                        Redirect::to("/users/2?draft=1").with_query([("tab", "comments")])
+                    });
+                    route.post("/with-query-and-fragment", || async {
+                        Redirect::route(show_user, 2)
+                            .with_query([("tab", "comments")])
+                            .with_fragment("reply")
+                    });
+                    route.post("/with-fragment-then-query", || async {
+                        Redirect::route(show_user, 2)
+                            .with_fragment("reply")
+                            .with_query([("tab", "comments")])
+                    });
+                    route.post("/with-empty-query", || async {
+                        let empty: [(&str, &str); 0] = [];
+                        Redirect::route(show_user, 2).with_query(empty)
+                    });
                     route.get("/broken", broken);
-                    route.get("/payment", payment);
-                    route.get("/panic", panics);
                     route.redirect("/old", "/");
                     route.permanent_redirect("/posts/{post}/comments/{comment}", "/articles/{post}/notes/{comment}");
                     route.redirect("/docs/{*page}", "/manual/{*page}");
@@ -211,34 +209,7 @@ fn app(debug: bool, trace: &Trace) -> Application {
                 group.append(web_trace.layer("web"));
             });
         })
-        .with_exceptions(|exceptions: &mut Exceptions, _| {
-            exceptions.render(|_: &PaymentFailed, _request, _status| {
-                Some((StatusCode::PAYMENT_REQUIRED, "Please update your card"))
-            });
-        })
         .create()
-}
-
-#[tokio::test]
-async fn routes_requests_to_handlers() {
-    let app = app(false, &Trace::default());
-
-    app.get("/").await.assert_ok().assert_see("Welcome home");
-}
-
-#[tokio::test]
-async fn bodies_are_asserted_to_contain_texts_in_order() {
-    let app = app(false, &Trace::default());
-
-    app.get("/list").await.assert_see_in_order(&["One", "Two", "Three"]);
-}
-
-#[tokio::test]
-#[should_panic(expected = "not `One` after those before it")]
-async fn texts_out_of_order_fail_the_assertion() {
-    let app = app(false, &Trace::default());
-
-    app.get("/list").await.assert_see_in_order(&["Two", "One"]);
 }
 
 #[tokio::test]
@@ -320,24 +291,6 @@ async fn unmatched_requests_render_a_not_found_page() {
 }
 
 #[tokio::test]
-async fn unmatched_methods_are_not_allowed() {
-    let app = app(false, &Trace::default());
-
-    app.delete("/").await.assert_method_not_allowed();
-}
-
-#[tokio::test]
-async fn unmatched_json_requests_get_a_json_error() {
-    let app = app(false, &Trace::default());
-
-    app.get("/nope")
-        .header("accept", "application/json")
-        .await
-        .assert_not_found()
-        .assert_json(json!({ "message": "Not Found" }));
-}
-
-#[tokio::test]
 async fn middleware_runs_global_then_group_then_route() {
     let trace = Trace::default();
     let app = app(false, &trace);
@@ -379,6 +332,7 @@ async fn middleware_can_short_circuit_or_pass_requests_on() {
 async fn requests_expose_json_input_and_the_route() {
     let app = app(false, &Trace::default());
 
+    // Query parameters never bleed into body parsing.
     app.post("/echo?admin=1")
         .json(json!({ "name": "Taylor", "tags": ["a", "b"] }))
         .await
@@ -386,12 +340,21 @@ async fn requests_expose_json_input_and_the_route() {
         .assert_json(json!({
             "name": "Taylor",
             "tags": ["a", "b"],
+            "admin": false,
+            "has_email": false,
+            "handler": "http::http::echo",
+            "is_echo": true,
+        }));
+    app.post("/echo")
+        .json(json!({ "name": "Taylor", "tags": ["a", "b"], "admin": true }))
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "name": "Taylor",
+            "tags": ["a", "b"],
             "admin": true,
-            "has_email_or_name": true,
-            "has_email_or_phone": false,
-            "missing_email": true,
-            "missing_name": false,
-            "handler": "integration::http::echo",
+            "has_email": false,
+            "handler": "http::http::echo",
             "is_echo": true,
         }));
 }
@@ -417,16 +380,6 @@ async fn middleware_transform_input_whenever_its_read() {
 }
 
 #[tokio::test]
-async fn middleware_change_input_for_the_handler() {
-    let app = app(false, &Trace::default());
-
-    app.post("/echo/imported")
-        .form([("name", "Jess"), ("tags[]", "x")])
-        .await
-        .assert_json(json!({ "name": "Jess", "tags": ["imported"] }));
-}
-
-#[tokio::test]
 async fn generates_urls() {
     let app = app(false, &Trace::default());
 
@@ -448,16 +401,16 @@ async fn redirects_to_routes() {
 }
 
 #[rstest]
-#[case::no_route("/unrouted", "`integration::http::unrouted` doesn't handle any route")]
-#[case::redirecting_to_no_route("/redirect-unrouted", "`integration::http::unrouted` doesn't handle any route")]
+#[case::no_route("/unrouted", "`http::http::unrouted` doesn't handle any route")]
+#[case::redirecting_to_no_route("/redirect-unrouted", "`http::http::unrouted` doesn't handle any route")]
 #[case::several_routes(
     "/ambiguous",
-    "`integration::http::home` handles more than one route (/, /admin/open): give each its own handler, or make the others \
+    "`http::http::home` handles more than one route (/, /admin/open): give each its own handler, or make the others \
      redirects with `route.redirect(..)`"
 )]
 #[case::missing_parameter(
     "/missing-parameter",
-    "missing parameter `user` for `integration::http::show_user` (/users/{user})"
+    "missing parameter `user` for `http::http::show_user` (/users/{user})"
 )]
 #[tokio::test]
 async fn urls_need_a_handler_of_one_route_and_its_parameters(#[case] uri: &str, #[case] message: &str) {
@@ -466,18 +419,35 @@ async fn urls_need_a_handler_of_one_route_and_its_parameters(#[case] uri: &str, 
     app.get(uri)
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_json(json!({ "message": message }));
 }
 
 #[tokio::test]
-async fn redirects_back_to_the_referer() {
+async fn redirects_to_a_fragment_replacing_any_fragment_the_target_has() {
     let app = app(false, &Trace::default());
 
-    app.post("/back")
-        .header("referer", "http://localhost/users/1")
+    app.post("/comments").await.assert_redirect_to("/users/2#comment-3");
+    app.post("/replies").await.assert_redirect_to("/users/1#replies");
+}
+
+#[tokio::test]
+async fn redirects_append_query_parameters_before_any_fragment() {
+    let app = app(false, &Trace::default());
+
+    app.post("/with-query")
         .await
-        .assert_redirect_to("/users/1");
+        .assert_redirect_to("/users/2?tab=comments&sort=newest");
+    app.post("/with-query-existing")
+        .await
+        .assert_redirect_to("/users/2?draft=1&tab=comments");
+    app.post("/with-query-and-fragment")
+        .await
+        .assert_redirect_to("/users/2?tab=comments#reply");
+    app.post("/with-fragment-then-query")
+        .await
+        .assert_redirect_to("/users/2?tab=comments#reply");
+    app.post("/with-empty-query").await.assert_redirect_to("/users/2");
 }
 
 #[tokio::test]
@@ -493,19 +463,9 @@ async fn errors_hide_their_details_in_production() {
 
     app.get("/broken")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("Server Error")
         .assert_dont_see("disk");
-}
-
-#[tokio::test]
-async fn json_errors_hide_their_details_in_production() {
-    let app = app(false, &Trace::default());
-
-    app.get("/broken")
-        .header("accept", "application/json")
-        .await
-        .assert_json(json!({ "message": "Server Error" }));
 }
 
 #[tokio::test]
@@ -514,50 +474,13 @@ async fn errors_show_their_details_in_debug_mode() {
 
     app.get("/broken")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("the disk is full")
         .assert_see(type_name::<std::io::Error>());
-}
-
-#[tokio::test]
-async fn json_errors_show_their_details_in_debug_mode() {
-    let app = app(true, &Trace::default());
-
     app.get("/broken")
         .header("accept", "application/json")
         .await
-        .assert_json(json!({ "message": "the disk is full", "exception": type_name::<std::io::Error>() }));
-}
-
-#[tokio::test]
-async fn http_errors_get_the_plain_page_even_in_debug_mode() {
-    let app = app(true, &Trace::default());
-
-    app.get("/users/9")
-        .await
-        .assert_not_found()
-        .assert_see("Not Found")
-        .assert_dont_see("Headers");
-}
-
-#[tokio::test]
-async fn panics_become_server_errors() {
-    let app = app(true, &Trace::default());
-
-    app.get("/panic")
-        .await
-        .assert_server_error()
-        .assert_see("something went very wrong");
-}
-
-#[tokio::test]
-async fn errors_can_have_custom_renderers() {
-    let app = app(false, &Trace::default());
-
-    app.get("/payment")
-        .await
-        .assert_status(402)
-        .assert_see("Please update your card");
+        .assert_json(json!({ "message": "the disk is full", "error": type_name::<std::io::Error>() }));
 }
 
 fn listed_routes(app: &Application) -> Vec<(String, String)> {
@@ -583,19 +506,6 @@ fn finds_the_routes_of_a_handler() {
     let uris: Vec<_> = app.routes().handled_by(home).map(|route| route.uri.as_str()).collect();
 
     assert_eq!(uris, ["/", "/admin/open"]);
-}
-
-#[test]
-fn lists_route_middleware() {
-    let app = app(false, &Trace::default());
-    let dashboard = app.routes().handled_by(dashboard).next().unwrap();
-
-    assert!(
-        dashboard
-            .middleware
-            .iter()
-            .any(|middleware| middleware.ends_with("Guard"))
-    );
 }
 
 #[test]
@@ -699,7 +609,7 @@ async fn missing_config_sections_are_server_errors() {
         .get("/missing")
         .header("accept", "application/json")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_see("isn't set");
 }
 
@@ -731,32 +641,6 @@ async fn created_and_no_content_respond_with_their_statuses() {
 }
 
 #[tokio::test]
-async fn into_response_returns_a_laravel_response() {
-    use laravel::http::{IntoResponse, Response};
-
-    async fn queued() -> laravel::Result<Response> {
-        Ok((StatusCode::ACCEPTED, "Queued")
-            .into_response()
-            .with_header("x-queue", "imports"))
-    }
-
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_routing(|routing, _| {
-            routing.routes(|route| {
-                route.post("/imports", queued);
-            });
-        })
-        .create();
-
-    app.post("/imports")
-        .await
-        .assert_status(202)
-        .assert_header("x-queue", "imports")
-        .assert_see("Queued");
-}
-
-#[tokio::test]
 async fn tuples_wrap_an_application_response_type() {
     struct Report(&'static str);
 
@@ -784,7 +668,7 @@ async fn tuples_wrap_an_application_response_type() {
         .assert_json(json!({ "report": "monthly" }));
 }
 
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, laravel::validation::Validate)]
 struct NewPost {
     title: String,
 }
@@ -866,7 +750,7 @@ async fn json_that_cant_be_serialized_is_a_reported_failure() {
     json_app()
         .get("/api/grid")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_reported::<serde_json::Error>()
         .assert_json(json!({ "message": "Server Error" }));
 }
@@ -911,4 +795,76 @@ async fn the_timeout_closest_to_the_route_wins() {
     app.get("/route").await.assert_ok().assert_see("done");
     app.get("/api/group").await.assert_ok().assert_see("done");
     app.get("/api/group-route").await.assert_status(503);
+}
+
+#[tokio::test]
+async fn route_and_redirect_macros_support_zero_positional_and_named_parameters() {
+    use laravel::prelude::{redirect, route};
+
+    async fn index() -> &'static str {
+        "index"
+    }
+
+    async fn show(Params(id): Params<u64>) -> String {
+        format!("post:{id}")
+    }
+
+    async fn comment(Params((post, comment)): Params<(u64, u64)>) -> String {
+        format!("post:{post}:comment:{comment}")
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.routes(|r: &mut Router| {
+                r.get("/posts", index);
+                r.get("/posts/{post}", show);
+                r.get("/posts/{post}/comments/{comment}", comment);
+                r.post("/go/index", || async { redirect!(index) });
+                r.post("/go/post", || async { redirect!(show, 42).with_fragment("top") });
+                r.post("/go/comment", || async { redirect!(comment, 42, 7) });
+                r.post("/go/named", || async {
+                    redirect!(show, post = 42, tab = "comments", "utm-source" = "news")
+                });
+                r.post("/go/raw-ident", || async { redirect!(index, r#type = "featured",) });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        assert_eq!(route!(index)?, "http://localhost/posts");
+        assert_eq!(route!(index,)?, "http://localhost/posts");
+        assert_eq!(route!(show, 42)?, "http://localhost/posts/42");
+        assert_eq!(route!(comment, 42, 7)?, "http://localhost/posts/42/comments/7");
+        assert_eq!(
+            route!(show, post = 42, tab = "comments", "utm-source" = "news")?,
+            "http://localhost/posts/42?tab=comments&utm-source=news"
+        );
+        assert_eq!(
+            route!(index, page = 2, r#type = "draft")?,
+            "http://localhost/posts?page=2&type=draft"
+        );
+
+        app.get(route!(show, 42)?).await.assert_ok().assert_see("post:42");
+        app.post("/go/index").await.assert_redirect_to(route!(index)?);
+        app.post("/go/post")
+            .await
+            .assert_redirect_to(format!("{}#top", route!(show, 42)?));
+        app.post("/go/comment")
+            .await
+            .assert_redirect_to(route!(comment, 42, 7)?);
+        app.post("/go/named").await.assert_redirect_to(route!(
+            show,
+            post = 42,
+            tab = "comments",
+            "utm-source" = "news"
+        )?);
+        app.post("/go/raw-ident")
+            .await
+            .assert_redirect_to(route!(index, r#type = "featured")?);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
 }

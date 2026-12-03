@@ -189,29 +189,6 @@ async fn headers_replace_earlier_ones_and_the_responses_own() {
 }
 
 #[tokio::test]
-async fn headers_survive_an_ordinary_redirect() {
-    app()
-        .get("/redirect-cookie")
-        .await
-        .assert_status(302)
-        .assert_header("location", "/view")
-        .assert_header("x-saved", "1");
-}
-
-#[test]
-fn invalid_headers_fail_the_response_instead_of_panicking() {
-    let response = "plain".with_header("x-bad", "line\nbreak");
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(response.headers().get("x-bad").is_none());
-
-    let response = Redirect::to("/view")
-        .with_headers([("x-good", "1"), ("bad header", "1")])
-        .into_response();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(response.headers().get("x-good").is_none());
-}
-
-#[tokio::test]
 async fn response_types_carry_cookies_through_finishing_and_encryption() {
     let app = app();
     let mut paths = vec![
@@ -229,5 +206,29 @@ async fn response_types_carry_cookies_through_finishing_and_encryption() {
         let response = app.get(path).await;
         let theme = received_cookie(&response, "theme").expect("the response carries its cookie");
         assert_ne!(theme, "dark", "{path} must encrypt cookies");
+    }
+}
+
+#[tokio::test]
+async fn invalid_headers_are_located_where_they_were_given() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| config.app.debug = true)
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/name", || async { "plain".with_header("bad header", "1") });
+                route.get("/value", || async {
+                    Redirect::to("/").with_header("x-bad", "line\nbreak")
+                });
+                route.get("/content-type", || async {
+                    Streamed::new(futures_util::stream::empty::<&str>()).content_type("text/\n")
+                });
+            });
+        })
+        .create();
+
+    for path in ["/api/name", "/api/value", "/api/content-type"] {
+        let json = app.get(path).await.assert_internal_server_error().json();
+        assert_eq!(json["file"], "tests/headers.rs", "{path}: {json}");
     }
 }

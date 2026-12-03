@@ -13,18 +13,18 @@
 
 The `laravel::hash` module hashes your users' passwords with bcrypt. Bcrypt is a great choice for passwords because you can tune how long a hash takes, and raise it as hardware gets faster. Slow is good when hashing passwords: the longer each guess takes, the longer an attacker needs to crack a stolen hash.
 
-Most applications rarely call the module directly. [Authentication](authentication.md) checks passwords when users log in and hashes them when users change them, and [`create!` and `update!`](models.md#creating-models) hash a password that fills a `PasswordHash` column. You'll call `hash::make` when you need a hash outside a model write.
+In most applications, you won't need to call this module directly. [Authentication](authentication.md) verifies and updates password hashes automatically, and [`create!` and `update!`](models.md#creating-models) hash plain passwords assigned to `PasswordHash` columns. Call `hash::make` directly when you need a hash outside a model write.
 
 <a name="configuration"></a>
 ## Configuration
 
-`BCRYPT_ROUNDS` sets bcrypt's work factor. Each extra round doubles the time a hash takes. The default of `12` is fine for most applications:
+By default, Laravel hashes passwords with a bcrypt cost factor of `12`. You can adjust the work factor with `BCRYPT_ROUNDS`, where each increment doubles the hashing time:
 
 ```ini
 BCRYPT_ROUNDS=12
 ```
 
-Tests that use [`for_testing`](testing.md#configuring-your-tests), as the skeleton's do, hash with fewer rounds to stay fast.
+Tests using [`for_testing`](testing.md#configuring-your-tests) automatically hash with fewer rounds to stay fast.
 
 <a name="basic-usage"></a>
 ## Basic usage
@@ -38,16 +38,15 @@ You may hash a password by calling `make`. It returns a [`PasswordHash`](#storin
 use laravel::hash::{self, Password};
 use laravel::model::create;
 use laravel::prelude::*;
-use laravel::validation::Valid;
 
-#[laravel::form]
+#[laravel::input]
 #[validate(anyone)]
 pub struct SignUp {
-    #[validate(required, max_length = 255)]
+    #[validate(required, max_length(255))]
     name: String,
     #[validate(required, email)]
     email: String,
-    #[validate(required, min_length = 8, confirmed)]
+    #[validate(required, password, confirmed)]
     password: Password,
 }
 
@@ -60,14 +59,14 @@ pub async fn sign_up(Valid(form): Valid<SignUp>) -> laravel::Result<Redirect> {
 }
 ```
 
-A model write hashes for you, so the handler may skip `make` and pass `password: &form.password` to `create!` instead. Call `make` yourself when you need the hash first, such as to store it somewhere other than a model.
+Because `create!` and `update!` hash plain-text passwords automatically when assigning to a `PasswordHash` column, the handler above could skip `hash::make` and pass `password: &form.password` directly. Call `hash::make` yourself when you need the hash outside a model operation.
 
-<a name="password-length"></a>
+<a name="password-fields"></a>
 #### Password fields
 
 Declare password fields in your forms as `Password` rather than `String`. Its debug output is `Password([redacted])`, so the plain-text password stays out of your logs.
 
-`Password` also enforces bcrypt's length limit. Bcrypt uses only the first 72 bytes of a password, so `make` refuses a longer one with a `422` error. A `Password` field fails validation instead, with a message on the field that you can show the user.
+`Password` also enforces bcrypt's length limit. Bcrypt uses only the first 72 bytes of a password, so `make` rejects longer inputs with a `422` error. A `Password` field instead fails validation and attaches an error message to that field for display to the user.
 
 <a name="storing-hashes"></a>
 ### Storing hashes
@@ -79,7 +78,6 @@ use laravel::hash::PasswordHash;
 use laravel::model::model;
 
 #[model]
-#[derive(Clone, Debug, Serialize)]
 pub struct User {
     pub id: i64,
     pub name: String,
@@ -94,7 +92,7 @@ pub struct User {
 <a name="verifying-that-a-password-matches-a-hash"></a>
 ### Verifying that a password matches a hash
 
-`check` verifies that a plain-text password, such as the one from your form, matches the user's stored hash. It returns `false` for a wrong password, and for a hash it can't read:
+The `hash::check` function verifies that a given plain-text password matches a stored bcrypt hash, returning `false` if the password does not match or the hash is malformed:
 
 ```rust
 use laravel::hash;
@@ -109,7 +107,7 @@ To log a user in, use [`Auth::attempt`](authentication.md#attempting-a-login) in
 <a name="determining-if-a-password-needs-to-be-rehashed"></a>
 ### Determining if a password needs to be rehashed
 
-`needs_rehash` tells you when a hash was made with different rounds from your configuration. Hash the password again right after `check` accepts it, while you still have the plain text:
+`needs_rehash` returns `true` when a stored hash uses a different cost factor than your current configuration. Rehash the password right after `check` succeeds while you still have the plain text:
 
 ```rust
 use laravel::hash;

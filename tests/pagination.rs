@@ -12,14 +12,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 #[model]
-#[derive(Clone, Debug, Serialize)]
 pub struct Author {
     pub id: i64,
     pub name: String,
 }
 
 #[model]
-#[derive(Clone, Debug, Serialize)]
 pub struct Book {
     pub id: i64,
     pub author_id: i64,
@@ -40,7 +38,6 @@ struct Listing {
 }
 
 #[model]
-#[derive(Clone, Debug, Serialize)]
 pub struct Article {
     pub id: i64,
     pub author_id: i64,
@@ -51,7 +48,6 @@ pub struct Article {
 }
 
 #[model]
-#[derive(Clone, Debug)]
 pub struct Note {
     pub id: i64,
     pub pinned_at: Option<Timestamp>,
@@ -111,6 +107,16 @@ fn app() -> Application {
                         });
                     Ok::<_, laravel::Error>(Json(books))
                 });
+                route.get("/books/appended", async || {
+                    let books = db::table("books")
+                        .select(["title"])
+                        .order_by("id")
+                        .paginate::<Row>(3)
+                        .await?
+                        .appends([("view", "grid")])
+                        .with_query_string();
+                    Ok::<_, laravel::Error>(Json(books))
+                });
                 route.get("/books/models", async || {
                     let books = Book::query()
                         .with(Book::author)
@@ -126,12 +132,25 @@ fn app() -> Application {
                         .order_by(Article::published_at.desc())
                         .order_by(Article::id.desc())
                         .cursor_paginate(2)
+                        .cursor(None::<String>)
                         .await?
                         .with_query_string();
                     Ok::<_, laravel::Error>(Json(articles))
                 });
                 route.get("/books/simple", async || {
                     let books = Book::query().order_by(Book::id).simple_paginate(3).await?;
+                    Ok::<_, laravel::Error>(Json(books))
+                });
+                route.get("/books/every", async || {
+                    let books = db::table("books")
+                        .select(["title"])
+                        .order_by("id")
+                        .paginate::<Row>(u64::MAX)
+                        .await?;
+                    Ok::<_, laravel::Error>(Json(books))
+                });
+                route.get("/books/every/simple", async || {
+                    let books = Book::query().order_by(Book::id).simple_paginate(u64::MAX).await?;
                     Ok::<_, laravel::Error>(Json(books))
                 });
             });
@@ -238,10 +257,10 @@ async fn a_page_that_isnt_a_whole_number_of_at_least_one_is_the_first_page() {
     seed(&app).await;
 
     for page in ["0", "-2", "two", "2.5", ""] {
-        let response = app.get(&format!("/books?page={page}")).await.assert_ok().json();
+        let response = app.get(format!("/books?page={page}")).await.assert_ok().json();
         assert_eq!(response["current_page"], 1, "page={page}");
         assert_eq!(titles(&response), ["A", "B", "C"], "page={page}");
-        let manual = app.get(&format!("/books/manual?page={page}")).await.assert_ok().json();
+        let manual = app.get(format!("/books/manual?page={page}")).await.assert_ok().json();
         assert_eq!(manual["data"], json!([1]), "page={page}");
     }
     let manual = app.get("/books/manual?page=3").await.assert_ok().json();
@@ -262,13 +281,43 @@ async fn a_page_past_the_last_page_is_empty() {
     assert_eq!((page["from"].clone(), page["to"].clone()), (Value::Null, Value::Null));
     assert_eq!(page["prev_page_url"], "http://localhost/books?page=8");
 
-    // Offsets past the largest a database takes, an `i64`, are empty pages too, not query errors...
+    // Pages stop at `u32::MAX`, so a page past it is an empty page too...
     for path in [
         "/books?page=4000000000000000000",
         "/books/simple?page=4000000000000000000",
     ] {
         let far = app.get(path).await.assert_ok().json();
         assert_eq!(far["data"], serde_json::json!([]), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_largest_page_size_puts_every_row_on_the_first_page() {
+    let app = app();
+    seed(&app).await;
+
+    // Limits and offsets past the largest a database takes, an `i64`, aren't query errors...
+    for path in ["/books/every", "/books/every/simple"] {
+        let first = app.get(path).await.assert_ok().json();
+        assert_eq!(first["data"].as_array().map(Vec::len), Some(7), "{path}");
+
+        let second = app.get(format!("{path}?page=2")).await.assert_ok().json();
+        assert_eq!(second["data"], json!([]), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_manual_paginator_holds_the_largest_page_a_request_can_ask_for() {
+    let app = app();
+
+    for page in ["9223372036854775807", "18446744073709551615", "4294967296"] {
+        let manual = app.get(format!("/books/manual?page={page}")).await.assert_ok().json();
+
+        assert_eq!(
+            (manual["current_page"].clone(), manual["from"].clone()),
+            (json!(4_294_967_295_u64), json!(12_884_901_883_u64)),
+            "page={page}"
+        );
     }
 }
 
@@ -286,6 +335,31 @@ async fn page_urls_keep_the_query_string_when_asked() {
     assert_eq!(
         page["next_page_url"],
         "http://localhost/books/filtered?filter%5Bauthor%5D=Ursula%20K&view=grid%20list&page=3"
+    );
+
+    let page = app
+        .get("/books/appended?view=table&tags%5B%5D=a&tags%5B%5D=b&page=2")
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(
+        page["next_page_url"], "http://localhost/books/appended?view=table&tags%5B%5D=a&tags%5B%5D=b&page=3",
+        "the request's value replaces the appended one, as a later `appends` would"
+    );
+}
+
+#[test]
+fn next_page_urls_keep_the_fragment_after_the_query() {
+    let page = Paginator::new(vec![1], 2, 1, 1).with_path("/users#list");
+    assert_eq!(page.next_page_url().as_deref(), Some("/users?page=2#list"));
+
+    let page = page.with_path("/users#list?details");
+    assert_eq!(page.next_page_url().as_deref(), Some("/users?page=2#list?details"));
+
+    let page = page.with_path("/users?sort=name#list").appends([("role", "admin")]);
+    assert_eq!(
+        page.next_page_url().as_deref(),
+        Some("/users?sort=name&role=admin&page=2#list")
     );
 }
 
@@ -446,7 +520,7 @@ async fn seed_articles() -> laravel::Result<()> {
             table.id();
             table.big_integer("author_id");
             table.string("title");
-            table.timestamp_tz("published_at");
+            table.timestamp("published_at");
         })
         .await?;
     db::table("authors").insert(values! { name: "Ursula" }).await?;
@@ -555,6 +629,19 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
         assert_eq!(titles_of(&rest, article_title), ["D", "E"]);
         assert_eq!(rest.items()[1].author.name, "Ursula");
 
+        // A model query ordered by a joined table's column selects it under an alias for the
+        // cursor, so it can't replace a model column of the same name.
+        let by_author = || {
+            Article::query()
+                .join("authors", col("authors.id").eq(col("articles.author_id")))
+                .order_by(col("authors.name"))
+                .order_by(Article::id.desc())
+        };
+        let first = by_author().cursor_paginate(3).await?;
+        let next = by_author().cursor_paginate(3).cursor(first.next_cursor().unwrap()).await?;
+        assert_eq!(titles_of(&first, article_title), ["E", "D", "C"]);
+        assert_eq!(titles_of(&next, article_title), ["B", "A"]);
+
         // `WHERE` can't name a select alias, so the cursor compares the aliased expression...
         let doubled = db::table("articles")
             .select(("id", (col("id") * 2).alias("doubled")))
@@ -600,6 +687,35 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn borrowed_cursor_inputs_fetch_the_same_page() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    cursor_app(connection)
+        .scope(async || {
+            seed_articles().await?;
+            let first = headlines().cursor_paginate::<Headline>(2).await?;
+            let cursor = first.next_cursor().unwrap();
+
+            let borrowed = headlines().cursor_paginate::<Headline>(2).cursor(&cursor).await?;
+            let optional = headlines()
+                .cursor_paginate::<Headline>(2)
+                .cursor(Some(cursor.as_str()))
+                .await?;
+            let reset = headlines()
+                .cursor_paginate::<Headline>(2)
+                .cursor(None::<String>)
+                .await?;
+
+            assert_eq!(titles_of(&borrowed, title), ["C", "B"]);
+            assert_eq!(titles_of(&optional, title), ["C", "B"]);
+            assert_eq!(titles_of(&reset, title), ["E", "D"]);
+            assert!(!cursor.is_empty());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn cursor_pages_follow_the_ordering_both_ways_on_sqlite() -> laravel::Result<()> {
     let mut connection = ConnectionConfig::new("sqlite::memory:");
     connection.max_connections = 1;
@@ -608,17 +724,17 @@ async fn cursor_pages_follow_the_ordering_both_ways_on_sqlite() -> laravel::Resu
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn cursor_pages_follow_the_ordering_both_ways_on_postgres() -> laravel::Result<()> {
     cursor_contract(cursor_app(ConnectionConfig::new(std::env::var(
-        "OMEGA_TEST_POSTGRES_URL",
+        "LARAVEL_TEST_POSTGRES_URL",
     )?)))
     .await
 }
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
 async fn cursor_pages_follow_the_ordering_both_ways_on_mysql() -> laravel::Result<()> {
     cursor_contract(cursor_app(ConnectionConfig::new(
         crate::support::mysql_or_mariadb_url().await?,
@@ -665,7 +781,7 @@ async fn a_cursor_page_reads_its_cursor_from_the_request_and_ignores_rows_added_
         "eyJpZCI6MX0",
         "eyJwdWJsaXNoZWRfYXQiOm51bGwsImlkIjozLCJfcG9pbnRzVG9OZXh0SXRlbXMiOnRydWV9",
     ] {
-        let page = app.get(&format!("/articles?cursor={cursor}")).await.assert_ok().json();
+        let page = app.get(format!("/articles?cursor={cursor}")).await.assert_ok().json();
         assert_eq!(titles(&page), ["F", "E"], "cursor={cursor}");
     }
 }
@@ -698,14 +814,6 @@ async fn cursor_pagination_needs_ordered_columns_it_can_read_back() {
                 .cursor_paginate::<(i64, String)>(2)
                 .await
                 .unwrap_err();
-            let joined = Article::query()
-                .join("authors", col("authors.id").eq(col("articles.author_id")))
-                .order_by(col("authors.name"))
-                .order_by(Article::id)
-                .cursor_paginate(2)
-                .await
-                .unwrap_err();
-
             let same_name = db::table("articles")
                 .join("authors", col("authors.id").eq(col("articles.author_id")))
                 .order_by(col("authors.id"))
@@ -722,16 +830,7 @@ async fn cursor_pagination_needs_ordered_columns_it_can_read_back() {
                 .unwrap_err();
 
             Ok::<_, laravel::Error>(
-                [
-                    unordered,
-                    expression,
-                    unselected,
-                    aliased,
-                    joined,
-                    same_name,
-                    other_table,
-                ]
-                .map(|error| error.to_string()),
+                [unordered, expression, unselected, aliased, same_name, other_table].map(|error| error.to_string()),
             )
         })
         .await
@@ -744,7 +843,6 @@ async fn cursor_pagination_needs_ordered_columns_it_can_read_back() {
             "`cursor_paginate` orders by columns only, such as `\"created_at\"`",
             "`cursor_paginate` reads `id` from each row, so select it",
             "`cursor_paginate` reads `title` from each row, but the query selects it as `headline`, so order by `headline`",
-            "`cursor_paginate` reads `name` from each row, so add it with `add_select`",
             "`cursor_paginate` orders by `authors.id` and `articles.id`, which each row holds as `id`; select one with an alias, such as `\"articles.id as articles_id\"`, and order by the alias",
             "`cursor_paginate` orders by `articles.id`, but each row's `id` is `authors.id`; select `articles.id` with an alias and order by the alias",
         ]

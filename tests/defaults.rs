@@ -25,14 +25,19 @@ fn app_with(env: &[(&str, &str)], configure: impl FnOnce(&mut laravel::config::C
         .with_routing(|routing, _| {
             routing.routes(|route: &mut Router| {
                 route.get("/", || async { "home" });
+                route.get("/unframeable", || async {
+                    Response::new("never framed").with_header("x-frame-options", "DENY")
+                });
                 route.delete("/posts/1", || async { "deleted" });
                 route.post("/posts/1", || async { "posted" });
                 route.post("/echo", |Json(body): Json<Value>| async move { Json(body) });
                 route
-                    .post(
-                        "/tiny",
-                        |request: Request| async move { request.all().len().to_string() },
-                    )
+                    .post("/tiny", |request: Request| async move {
+                        request
+                            .parse::<serde_json::Map<String, serde_json::Value>>()
+                            .map_or(0, |input| input.len())
+                            .to_string()
+                    })
                     .middleware(LimitBody::bytes(10));
                 route
                     .post("/tiny-json", |Json(body): Json<Value>| async move { Json(body) })
@@ -64,12 +69,47 @@ async fn requests_for_the_apps_host_and_subdomains_are_trusted() {
 
 #[tokio::test]
 async fn requests_for_other_hosts_are_rejected() {
-    app(PRODUCTION)
-        .get("/")
-        .header("host", "evil.com")
-        .await
+    let app = app(PRODUCTION);
+    let response = app.get("/").header("host", "evil.com").await;
+
+    response
         .assert_status(400)
-        .assert_see("The host `evil.com`");
+        .assert_see("Bad Request")
+        .assert_dont_see("evil.com");
+    assert!(
+        response
+            .error()
+            .is_some_and(|error| error.to_string().contains("the host `evil.com` isn't trusted"))
+    );
+    app.get("/")
+        .header("host", "evil.com")
+        .header("accept", "application/json")
+        .await
+        .assert_json(json!({ "message": "Bad request." }));
+}
+
+#[tokio::test]
+async fn every_response_carries_the_security_headers() {
+    let app = app(PRODUCTION);
+
+    for response in [
+        app.get("/").await,
+        app.get("/missing").await,
+        app.get("/").header("host", "evil.com").await,
+    ] {
+        response
+            .assert_header("x-frame-options", "SAMEORIGIN")
+            .assert_header("x-content-type-options", "nosniff");
+    }
+}
+
+#[tokio::test]
+async fn a_responses_own_frame_header_wins() {
+    app(&[])
+        .get("/unframeable")
+        .await
+        .assert_header("x-frame-options", "DENY")
+        .assert_header("x-content-type-options", "nosniff");
 }
 
 #[tokio::test]
@@ -92,17 +132,6 @@ async fn hosts_arent_checked_locally() {
 }
 
 #[tokio::test]
-async fn preflight_requests_are_answered_for_api_routes() {
-    app(&[])
-        .request(laravel::http::Method::OPTIONS, "/api/users")
-        .header("origin", "https://spa.example.com")
-        .header("access-control-request-method", "GET")
-        .await
-        .assert_ok()
-        .assert_header("access-control-allow-origin", "*");
-}
-
-#[tokio::test]
 async fn preflights_allow_the_headers_and_method_asked_for_including_authorization() {
     app(&[])
         .request(laravel::http::Method::OPTIONS, "/api/users")
@@ -111,6 +140,7 @@ async fn preflights_allow_the_headers_and_method_asked_for_including_authorizati
         .header("access-control-request-headers", "authorization,content-type")
         .await
         .assert_ok()
+        .assert_header("access-control-allow-origin", "*")
         .assert_header("access-control-allow-methods", "DELETE")
         .assert_header("access-control-allow-headers", "authorization,content-type");
 }
@@ -291,7 +321,12 @@ impl Middleware for ReadsInput {
 }
 
 fn limited_app(configure: impl FnOnce(&mut laravel::http::MiddlewareConfig) + 'static) -> Application {
-    let echo = |request: Request| async move { request.all().len().to_string() };
+    let echo = |request: Request| async move {
+        request
+            .parse::<serde_json::Map<String, serde_json::Value>>()
+            .map_or(0, |input| input.len())
+            .to_string()
+    };
 
     Application::configure()
         .replace_env(Env::default())
@@ -367,17 +402,30 @@ async fn bodies_within_the_default_limit_are_read() {
 
 const MB: usize = 1024 * 1024;
 
+#[derive(serde::Deserialize, laravel::validation::Validate)]
+#[validate(anyone)]
+struct Video {
+    video: Option<laravel::http::UploadedFile>,
+}
+
 fn sized_app() -> Application {
-    let count = |request: Request| async move { request.all().len().to_string() };
+    let count = |request: Request| async move {
+        request
+            .parse::<serde_json::Map<String, serde_json::Value>>()
+            .map_or(0, |input| input.len())
+            .to_string()
+    };
 
     Application::configure()
         .replace_env(Env::default())
         .with_routing(move |routing, _| {
             routing.routes(move |route: &mut Router| {
                 route.post("/default", count);
+                route.post("/ignores-input", || async { "ignored" });
                 route.post("/imports", count).middleware(LimitBody::megabytes(10));
-                let video =
-                    |request: Request| async move { request.file("video").map_or(0, |video| video.size()).to_string() };
+                let video = async |laravel::validation::Valid(form): laravel::validation::Valid<Video>| {
+                    form.video.map_or(0, |video| video.size()).to_string()
+                };
                 route.post("/videos", video);
                 route.post("/films", video).middleware(LimitUploads::megabytes(32));
             });
@@ -390,9 +438,27 @@ async fn bodies_read_into_memory_are_limited_to_2_mb() {
     let app = sized_app();
     let body = form_of(3 * MB);
 
-    app.post("/default").json(&body).await.assert_status(413);
+    let response = app.post("/default").json(&body).await;
+    response
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+    assert_eq!(
+        response.error().map(ToString::to_string).as_deref(),
+        Some("the request body is larger than its 2 MB limit (`LimitBody`): The POST data is too large.")
+    );
     app.post("/default").form(form_of(3 * MB)).await.assert_status(413);
     app.post("/imports").json(&body).await.assert_ok().assert_see("1");
+}
+
+#[tokio::test]
+async fn bodies_over_the_limit_are_too_large_before_the_handler_runs() {
+    let response = sized_app().post("/ignores-input").json(form_of(3 * MB)).await;
+
+    response.assert_status(413).assert_dont_see("ignored");
+    assert_eq!(
+        response.error().map(ToString::to_string).as_deref(),
+        Some("the request body is larger than its 2 MB limit (`LimitBody`): The POST data is too large.")
+    );
 }
 
 #[tokio::test]
@@ -433,7 +499,9 @@ async fn multipart_forms_may_be_up_to_16_mb() {
     app.post("/videos")
         .attach("video", Attachment::from_data(vec![0; 17 * MB], "clip.mp4"))
         .await
-        .assert_status(413);
+        .assert_status(413)
+        .assert_see("Content Too Large")
+        .assert_dont_see("LimitUploads");
 }
 
 #[tokio::test]
@@ -525,9 +593,7 @@ async fn configured_proxies_report_the_client() {
         .replace_env(Env::default())
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
-                route.get("/ip", |request: Request| async move {
-                    request.ip().map(|ip| ip.to_string()).unwrap_or_default()
-                });
+                route.get("/ip", |request: Request| async move { request.ip().to_string() });
             });
         })
         .with_middleware(|middleware, _| {
@@ -552,9 +618,7 @@ async fn invalid_proxies_are_an_error_that_keeps_the_trusted_proxies() {
         .replace_env(Env::default())
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
-                route.get("/ip", |request: Request| async move {
-                    request.ip().map(|ip| ip.to_string()).unwrap_or_default()
-                });
+                route.get("/ip", |request: Request| async move { request.ip().to_string() });
             });
         })
         .with_middleware(|middleware, _| {

@@ -1,4 +1,4 @@
-//! The Redis cache driver, against the server in `OMEGA_TEST_REDIS_URL`.
+//! The Redis cache driver, against the server in `LARAVEL_TEST_REDIS_URL`.
 
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ async fn expires_in(connection: &mut Connection, key: &str) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn values_are_kept_on_the_cache_connection_under_the_prefix() -> laravel::Result<()> {
     let prefix = key("cache");
     let app = application("redis", &prefix);
@@ -127,27 +127,11 @@ async fn values_contract(app: &Application, prefix: &str) -> laravel::Result<()>
     assert!(lock.is_owned().await?, "flushing keeps locks on the lock connection");
     lock.release().await?;
 
-    // Concurrent attempts swap the same bucket, and exactly the limit succeed...
-    let limit = laravel::rate_limit::Limit::per_minute(3);
-    let tasks =
-        (0..10).map(|_| laravel::task::spawn(async move { laravel::rate_limit::attempt("imports", limit).await }));
-    let mut allowed = 0;
-    for task in tasks {
-        allowed += usize::from(task.await.expect("the task doesn't panic")?.is_ok());
-    }
-    assert_eq!(allowed, 3);
-    let too_many = laravel::rate_limit::check("imports", limit).await?.unwrap_err();
-    let wait = *too_many.retry_after();
-    assert!(
-        wait > Duration::from_secs(19) && wait <= Duration::from_secs(20),
-        "one attempt back every 20 seconds: {wait:?}"
-    );
-
-    Ok(())
+    crate::cache::concurrency_contract().await
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn locks_are_kept_on_the_lock_connection_under_the_prefix() -> laravel::Result<()> {
     let prefix = key("cache");
     let app = application("redis", &prefix);
@@ -195,10 +179,10 @@ async fn locks_contract(app: &Application, prefix: &str) -> laravel::Result<()> 
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_CLUSTER_URL pointing to a node of a disposable Redis Cluster"]
+#[ignore = "requires LARAVEL_TEST_REDIS_CLUSTER_URL pointing to a node of a disposable Redis Cluster"]
 async fn values_spread_across_the_nodes_of_a_cluster() -> laravel::Result<()> {
-    let node =
-        std::env::var("OMEGA_TEST_REDIS_CLUSTER_URL").expect("OMEGA_TEST_REDIS_CLUSTER_URL points to a cluster node");
+    let node = std::env::var("LARAVEL_TEST_REDIS_CLUSTER_URL")
+        .expect("LARAVEL_TEST_REDIS_CLUSTER_URL points to a cluster node");
     let prefix = key("cache");
     let app = Application::configure()
         .replace_env(Env::from_iter([("CACHE_STORE", "redis")]))
@@ -232,7 +216,7 @@ async fn values_spread_across_the_nodes_of_a_cluster() -> laravel::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn counters_that_arent_integers_are_errors_a_failover_store_returns() -> laravel::Result<()> {
     let app = application("failover", &key("cache"));
 
@@ -254,4 +238,117 @@ async fn counters_that_arent_integers_are_errors_a_failover_store_returns() -> l
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn failures_name_the_redis_connection_that_failed() -> laravel::Result<()> {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "redis")]))
+        .with_config(|config, _| {
+            config
+                .redis
+                .add_connection("cache", ConnectionConfig::new("redis://127.0.0.1:1"))
+                .add_connection("default", ConnectionConfig::new("redis://127.0.0.1:1"));
+        })
+        .create();
+
+    app.scope(async || {
+        let lock = laravel::cache::lock("reports", MINUTE)?;
+        let (read, locked) = tokio::join!(laravel::cache::get::<String>("name"), lock.acquire());
+
+        let read = read.unwrap_err().to_string();
+        assert!(read.starts_with("Redis connection `cache` failed: "), "{read}");
+        let locked = locked.unwrap_err().to_string();
+        assert!(locked.starts_with("Redis connection `default` failed: "), "{locked}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn the_schedulers_locks_are_untraced_but_its_filters_are_not() {
+    use std::sync::{Arc, Mutex};
+
+    use laravel::testing::MakesConsoleRequests;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::registry::LookupSpan;
+
+    /// Each Redis command's span, its command, and whether it runs inside an untraced span.
+    #[derive(Clone, Default)]
+    struct Commands(Arc<Mutex<Vec<(tracing::span::Id, String, bool)>>>);
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for Commands {
+        fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: Context<'_, S>) {
+            if attrs.metadata().target() == "laravel::redis" {
+                let span = ctx.span(id).unwrap();
+                let untraced = span.scope().skip(1).any(|ancestor| ancestor.name() == "untraced");
+                self.0.lock().unwrap().push((id.clone(), String::new(), untraced));
+            }
+        }
+
+        fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, _: Context<'_, S>) {
+            let mut commands = self.0.lock().unwrap();
+            if let Some((_, name, _)) = commands.iter_mut().find(|(span, ..)| span == id) {
+                values.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "db.operation.name" {
+                        *name = format!("{value:?}").trim_matches('"').to_owned();
+                    }
+                });
+            }
+        }
+    }
+
+    let (url, prefix) = (server(), key("schedule"));
+    let flag = format!("{prefix}:flag");
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "redis")]))
+        .with_config(move |config, _| {
+            config.cache.prefix = prefix;
+            config
+                .redis
+                .add_connection("default", ConnectionConfig::new(url.clone()).database(14));
+            config
+                .redis
+                .add_connection("cache", ConnectionConfig::new(url).database(13));
+        })
+        .with_schedule(move |schedule, _| {
+            schedule
+                .call(|| async {})
+                .name("locked")
+                .without_overlapping()
+                .on_one_runner()
+                .when(move || {
+                    let flag = flag.clone();
+                    async move {
+                        let flagged: Option<String> = laravel::redis::get(flag).await?;
+                        Ok(flagged.is_none())
+                    }
+                });
+        })
+        .create();
+
+    // `Lines` registers a second subscriber, so other tests' threads don't cache Redis's spans as disabled...
+    let (_lines, _capture) = crate::logging::Lines::capture();
+    let commands = Commands::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(commands.clone()));
+    app.command("schedule:run").await.assert_successful();
+
+    let commands: Vec<_> = commands
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, name, untraced)| (name.clone(), *untraced))
+        .collect();
+    let traced: Vec<_> = commands
+        .iter()
+        .filter(|(_, untraced)| !untraced)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(traced, ["GET"], "only the filter's command is traced: {commands:?}");
+    assert!(
+        commands.iter().filter(|(_, untraced)| *untraced).count() >= 3,
+        "the claim, the lock, and its release ran: {commands:?}"
+    );
 }

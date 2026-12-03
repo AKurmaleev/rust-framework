@@ -12,7 +12,7 @@ use laravel::task;
 use laravel::testing::MakesHttpRequests;
 use laravel::time::ToSpan;
 use serde_json::json;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 fn app() -> laravel::foundation::ApplicationBuilder {
     Application::configure().replace_env(Env::default())
@@ -63,40 +63,13 @@ async fn spawned_work_shares_request_context_services_and_memos() {
 }
 
 #[tokio::test]
-async fn join_macros_borrow_locals_and_keep_order_while_try_join_returns_errors() {
-    let app = app().create();
-    app.scope(async || {
-        context::add("value", 41u64);
-        let text = String::from("borrowed");
-        let (send, receive) = oneshot::channel();
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            task::join!(
-                async { receive.await.unwrap() + context::get::<u64>("value").unwrap() },
-                async {
-                    send.send(7u64).unwrap();
-                    text.as_str()
-                },
-            )
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, (48, "borrowed"));
-        let result = task::try_join!(std::future::pending::<Result<u64, &str>>(), async {
-            Err::<String, _>("failed")
-        },);
-        assert_eq!(result, Err("failed"));
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn handles_return_operation_errors_and_panics_without_automatic_reporting() {
     let reports = Arc::new(Mutex::new(Vec::new()));
     let app = app()
-        .with_exceptions({
+        .with_errors({
             let reports = Arc::clone(&reports);
-            move |exceptions, _| {
-                exceptions.report_all(move |error| reports.lock().unwrap().push(error.to_string()));
+            move |errors, _| {
+                errors.report_all(move |error| reports.lock().unwrap().push(error.to_string()));
             }
         })
         .create();
@@ -127,11 +100,11 @@ async fn background_outlives_the_handler_and_reports_failures_with_context() {
         let reported = Arc::new(Notify::new());
         let reports = Arc::new(Mutex::new(Vec::new()));
         let app = app()
-            .with_exceptions({
+            .with_errors({
                 let reported = Arc::clone(&reported);
                 let reports = Arc::clone(&reports);
-                move |exceptions, _| {
-                    exceptions.report_all(move |error| {
+                move |errors, _| {
+                    errors.report_all(move |error| {
                         assert_eq!(context::get::<u64>("order"), Some(43));
                         reports.lock().unwrap().push(error.to_string());
                         reported.notify_one();
@@ -287,10 +260,10 @@ fn invalid_ticks_stop_the_application_from_starting() {
     assert!(error.contains("interval must be longer than zero"), "{error}");
 
     let error = startup_error(|ticks| {
-        ticks.every(10.seconds(), || async {}).jitter(10.seconds());
+        ticks.every(90.seconds(), || async {}).jitter(90.seconds());
     });
     assert!(
-        error.contains("jitter of 10s must be shorter than its interval of 10s"),
+        error.contains("jitter of 1m 30s must be shorter than its interval of 1m 30s"),
         "{error}"
     );
 
@@ -331,4 +304,117 @@ async fn timeout_returns_the_output_in_time_and_a_504_after_the_limit() {
     assert_eq!(error.status(), 504);
     assert_eq!(error.downcast_ref::<task::TimedOut>().unwrap().limit(), 2.seconds());
     assert_eq!(error.to_string(), "the operation didn't finish within 2s");
+
+    let started = tokio::time::Instant::now();
+    let limited = task::timeout(2.seconds(), std::future::pending::<()>());
+    task::sleep(1.second()).await;
+    assert_eq!(limited.await.unwrap_err().status(), 504);
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn map_limits_concurrency_preserves_order_and_avoids_head_of_line_blocking() {
+    let running = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let gate = Notify::new();
+    let done = AtomicUsize::new(0);
+
+    let results = task::map(1..=7_usize, 3, async |page| -> Result<String, &'static str> {
+        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+
+        // Page 1 blocks until pages 2..=7 have all finished through the remaining 2 slots,
+        // proving there is no head-of-line blocking and results still return in input order.
+        if page == 1 {
+            gate.notified().await;
+        } else {
+            tokio::task::yield_now().await;
+            if done.fetch_add(1, Ordering::SeqCst) + 1 == 6 {
+                gate.notify_one();
+            }
+        }
+
+        running.fetch_sub(1, Ordering::SeqCst);
+        Ok(format!("page {page}"))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        results,
+        vec!["page 1", "page 2", "page 3", "page 4", "page 5", "page 6", "page 7"]
+    );
+    assert_eq!(peak.load(Ordering::SeqCst), 3);
+    assert_eq!(running.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn map_cancels_in_flight_work_and_stops_starting_items_on_error() {
+    struct Cancelled<'a>(&'a AtomicUsize);
+    impl Drop for Cancelled<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let started_later = AtomicUsize::new(0);
+    let dropped = AtomicUsize::new(0);
+
+    let error = task::map(1..=6_usize, 2, async |page| -> Result<usize, &'static str> {
+        if page > 2 {
+            started_later.fetch_add(1, Ordering::SeqCst);
+        }
+        if page == 2 {
+            return Err("rate limited");
+        }
+        let _guard = Cancelled(&dropped);
+        std::future::pending::<()>().await;
+        Ok(page)
+    })
+    .await
+    .unwrap_err();
+
+    assert_eq!(error, "rate limited");
+    assert_eq!(started_later.load(Ordering::SeqCst), 0);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn map_handles_empty_input_and_works_in_handlers_with_borrowed_locals_and_context() {
+    let empty: Vec<usize> = task::map(Vec::<usize>::new(), 3, async |n| -> Result<usize, ()> {
+        unreachable!("called with {n}")
+    })
+    .await
+    .unwrap();
+    assert!(empty.is_empty());
+
+    let app = app()
+        .with_routing(|routing, _| {
+            routing.routes(|routes| {
+                routes.get("/map", || async {
+                    context::add("tenant", "acme");
+                    let prefix = String::from("org:");
+                    let orgs = ["laravel", "rust-lang", "tokio-rs"];
+
+                    let labeled = task::map(orgs, 2, async |org| -> laravel::Result<String> {
+                        let tenant = context::get::<String>("tenant").unwrap();
+                        Ok(format!("{tenant}:{prefix}{org}"))
+                    })
+                    .await?;
+
+                    Ok::<_, laravel::Error>(Json(json!({ "orgs": labeled })))
+                });
+            });
+        })
+        .create();
+
+    app.get("/map")
+        .await
+        .assert_json(json!({ "orgs": ["acme:org:laravel", "acme:org:rust-lang", "acme:org:tokio-rs"] }));
+}
+
+#[test]
+#[should_panic(expected = "at least 1")]
+fn map_panics_when_limit_is_zero() {
+    drop(task::map(std::iter::empty::<usize>(), 0, async |n| Ok::<_, ()>(n)));
 }

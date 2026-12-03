@@ -1,4 +1,4 @@
-//! The Redis session driver, against the server in `OMEGA_TEST_REDIS_URL`.
+//! The Redis session driver, against the server in `LARAVEL_TEST_REDIS_URL`.
 
 use laravel::Application;
 use laravel::config::Env;
@@ -11,7 +11,7 @@ use laravel::testing::MakesHttpRequests;
 use serde_json::json;
 use tokio::sync::Notify;
 
-use crate::redis::{key, server};
+use crate::support::redis::{key, server};
 
 /// Holds `/slow` requests after they've read the session, until the test releases them.
 #[derive(Default)]
@@ -42,9 +42,14 @@ fn application(prefix: &str) -> Application {
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
+                #[derive(serde::Deserialize, laravel::validation::Validate)]
+                struct Remembered {
+                    #[serde(default)]
+                    name: String,
+                }
                 route.post("/remember", |request: Request| async move {
                     let session = request.session()?;
-                    session.put("name", request.string("name").unwrap_or_default());
+                    session.put("name", request.parse::<Remembered>()?.name);
                     Ok::<_, laravel::Error>(session.id())
                 });
                 route.get("/show", |request: Request| async move {
@@ -75,7 +80,7 @@ fn application(prefix: &str) -> Application {
 }
 
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_REDIS_URL pointing to a disposable Redis server"]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn sessions_are_kept_on_the_session_connection_for_their_lifetime() -> laravel::Result<()> {
     let prefix = key("sessions");
     let app = application(&prefix);

@@ -1,8 +1,9 @@
-# Package development
+# Package Development
 
 - [Introduction](#introduction)
 - [Creating a package](#creating-a-package)
 - [Service providers](#service-providers)
+    - [What a provider can add](#what-a-provider-can-add)
 - [Installing a package](#installing-a-package)
     - [Adding the crate](#adding-the-crate)
     - [Enabling package features](#enabling-package-features)
@@ -15,38 +16,42 @@
 - [Assets](#assets)
     - [Building assets with Vite](#building-assets-with-vite)
 - [Migrations](#migrations)
-- [Commands](#commands)
+- [Commands and scheduled tasks](#commands)
 - [Errors](#errors)
 - [Logging](#logging)
-- [Head metadata](#head-metadata)
 - [Checks at boot](#checks-at-boot)
 - [Testing packages](#testing-packages)
 
 <a name="introduction"></a>
 ## Introduction
 
-Packages are the main way to add features to Laravel. A package might be a client for a payment provider, or a complete admin panel with its own routes, views, and tables.
+Packages are the primary way to extend Laravel with reusable functionality, from a payment provider client to a full admin panel with its own routes, views, and database tables.
 
-Many crates, such as `reqwest` and `chrono`, work in any Rust program, and you add them to `Cargo.toml` as usual. This page covers the other kind: crates built for Laravel, which add configuration, services, routes, and views to an application. Such a package is an ordinary library crate that depends on Laravel and plugs into an application through a [service provider](providers.md). Any application can install it by adding the crate and registering your provider.
+General-purpose Rust crates such as `reqwest` and `chrono` work in any application by adding them to `Cargo.toml`. Laravel packages go further: they are standard Rust library crates that depend on `laravel-rust` and integrate with an application through a [service provider](#service-providers), adding configuration, services, routes, views, assets, and migrations.
 
-The examples on this page build `example-package`, a package that serves inspiring quotes. It adds configuration, a service, routes, middleware, a view, and a stylesheet to the applications that install it.
+To illustrate each piece, we'll build `example-package`, a package that serves inspiring quotes with its own configuration, service, routes, middleware, views, and stylesheet.
 
 <a name="creating-a-package"></a>
 ## Creating a package
 
-Create a library crate with `cargo new --lib`, then add Laravel to its dependencies with the default features turned off:
+Create a library crate with `cargo new --lib`, then add `laravel-rust` with default features disabled:
 
-```toml
-[dependencies]
-laravel-rust = { path = "../rust-framework", default-features = false }
+```shell
+cargo add laravel-rust --no-default-features
 ```
 
-Cargo combines the features that every crate turns on, so a package that keeps the defaults turns on Inertia and MiniJinja in every application that installs it. Enable `inertia` only if your package uses `laravel::inertia`, and `minijinja` only if it uses the MiniJinja engine directly. A package with [migrations](#migrations) needs the `database` feature. For now, packages depend on the framework by path.
+Because Cargo unifies enabled features across the dependency graph, keeping default features enabled in a package would force Inertia and MiniJinja onto every application that installs it. Enable `inertia` only if your package uses `laravel::inertia`, `minijinja` only if it calls the MiniJinja engine directly, and `database` if it ships [migrations](#migrations):
+
+```toml
+# Cargo.toml
+[dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["database"] }
+```
 
 <a name="service-providers"></a>
 ## Service providers
 
-Everything your package adds to an application goes through its service provider, a struct that implements `ServiceProvider`:
+A service provider is a struct implementing `ServiceProvider` that serves as the entry point for everything your package registers:
 
 ```rust
 use laravel::config::{Config, Env};
@@ -57,7 +62,7 @@ pub struct InspireServiceProvider;
 
 impl ServiceProvider for InspireServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        // Set your package's configuration...
+        // Register your package's default configuration...
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -65,57 +70,88 @@ impl ServiceProvider for InspireServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        // Check that the package can run...
+        // Validate configuration or run startup checks...
 
         Ok(())
     }
 }
 ```
 
-Each method is optional. Most of what a package adds goes in `register`, through builders such as `app.routing()` and `app.views()`. The sections below show the builders one at a time, but your provider calls them all from one `register` method. [Service providers](providers.md) covers every builder and the order in which the methods run.
+All three methods are optional. Laravel invokes them in order:
+
+1. **`config`** runs on every provider to register default [configuration](#configuration). Application configuration runs afterward so application settings override package defaults.
+2. **`register`** runs on every provider to bind services, routes, views, commands, and other hooks. Configuration is final at this stage, so you can inspect `app.config()` to decide what to register.
+3. **`boot`** runs once during application startup, before serving requests or running commands. Use it to resolve services and perform [startup checks](#checks-at-boot).
+
+`register` cannot resolve services directly because services are constructed lazily on first use. When one service depends on another, resolve the dependency inside the service's factory.
+
+<a name="what-a-provider-can-add"></a>
+### What a provider can add
+
+Inside `register`, `Registrar` exposes builders corresponding to the callbacks in an application's `src/app.rs`:
+
+| Builder | Registers | Counterpart in `src/app.rs` |
+| --- | --- | --- |
+| `routing()` | [Routes](#routes) and embedded [assets](#assets) | `with_routing` |
+| `middleware()` | Global, `web`, and `api` [middleware](#middleware) | `with_middleware` |
+| `views()` | [View](#views) namespaces, engines, and shared data | `with_views` |
+| `events()` | [Event listeners](events.md) | `with_events` |
+| `commands()` | [Console commands](#commands) | `with_commands` |
+| `schedule()` | [Scheduled tasks](#commands) | `with_schedule` |
+| `ticks()` | [Ticks](tasks.md#ticks) that repeat in the server and queue workers | `with_ticks` |
+| `errors()` | Custom [error](#errors) statuses and renderers | `with_errors` |
+| `logging()` | Custom [`tracing` layers](#logging) | `with_logging` |
+| `head()` | Default [`<head>` tags](head.md) | `with_head` |
+| `migrations()` | Package [migrations](#migrations) | `with_migrations` |
+| `sessions()`, `cache()`, `mail()`, `queue()`, `features()` | Custom drivers such as a [session store](session.md#session-stores-of-your-own) or [cache store](cache.md#custom-drivers) | `with_services` |
+
+Packages cannot register [authentication guards](authentication.md#registering-a-guard); only the application registers guards via `with_auth`.
 
 <a name="installing-a-package"></a>
 ## Installing a package
 
-Installing a package takes two steps: add the crate to your application, then register its service provider.
+Installing a Laravel package into an application takes two explicit steps: adding the crate to your `Cargo.toml` and registering its service provider in `src/app.rs`. Registering providers explicitly keeps your application's startup sequence transparent and lets you see every package your application loads in one place.
 
 <a name="adding-the-crate"></a>
 ### Adding the crate
 
-From your application's directory, add the package with `cargo add`:
+From your application's root directory, add the package using `cargo add`:
 
 ```shell
 cargo add example-package
 ```
 
-Cargo adds the package's latest version to the `[dependencies]` section of your `Cargo.toml`:
+Cargo resolves the latest compatible version and adds the crate under `[dependencies]` in your `Cargo.toml`:
 
 ```toml
 [dependencies]
 example-package = "0.1.0"
 ```
 
+When developing a package locally alongside an application, you can point Cargo directly at your local checkout instead using `cargo add --path ../example-package`.
+
 <a name="enabling-package-features"></a>
 ### Enabling package features
 
-Some packages put optional parts behind Cargo features, so applications that don't use them don't compile them. For example, `example-package` might keep a PDF export of its quotes behind a `pdf` feature. The package's README lists its features. Turn on the ones you need with `--features`:
+To keep compile times fast and binaries small, packages often place optional capabilities (such as a `pdf` feature for exporting quotes as PDFs) behind Cargo features so applications only compile what they actually use. You can enable optional features when adding the package:
 
 ```shell
 cargo add example-package --features pdf
 ```
 
-To change the features later, edit the dependency in `Cargo.toml`:
+Or enable them directly in `Cargo.toml`:
 
 ```toml
+[dependencies]
 example-package = { version = "0.1.0", features = ["pdf"] }
 ```
 
-You don't need to turn on Laravel features for a package. The package turns on the framework features it uses, and Cargo combines them with your application's.
+You do not need to manually enable any `laravel-rust` features that a package depends on; Cargo merges the package's required features with your application's automatically during compilation.
 
 <a name="registering-the-provider"></a>
 ### Registering the provider
 
-Register the package's provider in `src/app.rs` with `with_providers`:
+Adding a crate to `Cargo.toml` makes its types available to import, but it does not wire anything into your application yet. To activate the package's configuration defaults, services, routes, views, middleware, and migrations, register its service provider in `src/app.rs` using `with_providers`:
 
 ```rust
 use laravel::Application;
@@ -126,12 +162,12 @@ Application::configure()
     })
 ```
 
-Your application's own callbacks, such as `with_config` and `with_middleware`, run after every provider, so the application can change anything a package sets up.
+Providers execute in the order they are added, so if two providers bind the same service or setting, the later provider overrides the earlier one. Regardless of where `with_providers` appears in your `Application::configure()` chain, your application's own callbacks (`with_config`, `with_services`, `with_routing`, `with_middleware`, and so on) always run after all providers, ensuring your application can always customize or replace any package default.
 
 <a name="configuration"></a>
 ## Configuration
 
-Most packages have settings that each application chooses, such as an API key or whether a feature is on. Give your package a [config section](configuration.md#your-own-config-sections) of its own, derived the same way an application derives one:
+Most packages need to expose configurable settings such as API keys, feature toggles, or default behaviors. Inside your package, define a public [configuration section](configuration.md#your-own-config-sections) struct by deriving `Section`, and annotate its fields with `#[env(..)]` attributes so applications can configure them through environment variables:
 
 ```rust
 use laravel::config::Section;
@@ -145,17 +181,28 @@ pub struct InspireConfig {
 }
 ```
 
-In your provider's `config` method, `config.discover` sets every section your crate derives from the environment:
+While Laravel discovers `#[derive(Section)]` structs in an application's own `app` crate automatically, packages opt in from their service provider's `config` method. Calling `config.discover(env!("CARGO_CRATE_NAME"), env)` inside your package's `ServiceProvider::config` method loads every derived section in your package crate from the environment:
 
 ```rust
-fn config(&self, config: &mut Config, env: &Env) {
-    config.discover(env!("CARGO_CRATE_NAME"), env);
+use laravel::config::{Config, Env};
+use laravel::foundation::ServiceProvider;
+
+impl ServiceProvider for InspireServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
 }
 ```
 
-The application's configuration runs afterwards, so it may change one of your settings and keep your defaults for the rest. `section_mut` needs your section to implement `Clone`:
+If you need to construct a configuration section in Rust rather than deriving `Section`, you may register it directly with `config.set(..)` inside your package provider's `config` method instead.
+
+Because every package provider's `config` method runs before the application's own `with_config` callback, an application that installs your package can override individual fields in `src/app.rs` while keeping the rest of your package's defaults intact. Derive `Clone` on your section struct so consuming applications can mutate it with `section_mut`:
 
 ```rust
+// src/app.rs (in the consuming application)
+use example_package::InspireConfig;
+use laravel::Application;
+
 Application::configure()
     .with_config(|config, _| {
         config.section_mut::<InspireConfig>().header = false;
@@ -165,7 +212,7 @@ Application::configure()
 <a name="services"></a>
 ## Services
 
-Register your package's [services](container.md) in `register`. The example package has a `Quotes` service, which holds the quotes to choose from:
+Register your package's [services](container.md) inside `register`. For example, this registers a `Quotes` singleton initialized from `InspireConfig`:
 
 ```rust
 use laravel::container::Registrar;
@@ -194,9 +241,9 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-A singleton's factory runs the first time something resolves the service, so it sees the final configuration, including the application's changes.
+Because singleton factories run lazily on first resolution, they always see the application's final configuration.
 
-You may also write the factory as a [service function](container.md#service-functions). `app.discover` registers all of your crate's service functions at once, along with its command functions, listeners, and scheduled tasks:
+You may also define services using [`#[singleton]` or `#[bind]`](container.md#service-functions) and call `app.discover` to register all attribute-based services, command functions, listeners, and scheduled tasks in your crate at once:
 
 ```rust
 use laravel::config::Section;
@@ -212,12 +259,12 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-Applications may then take your service as an `Inject<Quotes>` argument, or replace it with their own in `with_services`.
+Applications can inject your service with `Inject<Quotes>` or replace it in `with_services`.
 
 <a name="routes"></a>
 ## Routes
 
-Add routes to the `web` or `api` group through `app.routing()`:
+Register routes in the `web` or `api` group through `app.routing()`:
 
 ```rust
 use laravel::container::{Inject, Registrar};
@@ -234,31 +281,34 @@ pub async fn inspire(quotes: Inject<Quotes>) -> String {
 }
 ```
 
-Make your handlers public. [Routes are identified by their handlers](routing.md#routes-are-identified-by-their-handlers), so applications link to your routes through them, as in `laravel::url::route(example_package::inspire, ())`.
+Make your route handlers `pub`. Because [routes are identified by their handlers](routing.md#routes-are-identified-by-their-handlers), applications link to package routes via the handler path, such as `route!(example_package::inspire)?`.
 
 <a name="middleware"></a>
 ## Middleware
 
-Add [middleware](middleware.md) through `app.middleware()`. Configuration is already final in `register`, so you may add a middleware only when its setting is on, instead of checking the setting on every request:
+Your package can add global, `web`, or `api` [middleware](middleware.md) through `app.middleware()` inside its service provider's `register` method. Because every provider's `config` method and the application's `with_config` callback have already run by the time `register` executes, you can inspect the final `InspireConfig` and attach `AddInspiration` only when `header` is enabled:
 
 ```rust
 use laravel::container::Registrar;
+use laravel::foundation::ServiceProvider;
 
-fn register(&self, app: &mut Registrar) {
-    if app.config().section::<InspireConfig>().header {
-        app.middleware().web(|web| {
-            web.append(AddInspiration);
-        });
+impl ServiceProvider for InspireServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        if app.config().section::<InspireConfig>().header {
+            app.middleware().web(|web| {
+                web.append(AddInspiration);
+            });
+        }
     }
 }
 ```
 
-Here, `AddInspiration` is the package's middleware, which adds a quote to each response's headers. The application's `with_middleware` runs afterwards, so it may remove yours with `web.remove::<AddInspiration>()`.
+Consuming applications run their own `with_middleware` callback after all providers, so an application can also remove a package's middleware in `src/app.rs` using `web.remove::<AddInspiration>()`.
 
 <a name="views"></a>
 ## Views
 
-A deployed application is one binary, without your package's source files, so a package embeds its files in the binary with `laravel::embed!`. The macro takes a directory relative to your package's `Cargo.toml`. To ship [views](views.md), embed them and register them under a namespace through `app.views()`:
+Because a deployed Laravel application is a single binary without your package's source tree, embed package templates using `laravel::embed!` (resolved relative to your package's `Cargo.toml`) and register them under a namespace:
 
 ```rust
 use laravel::container::Registrar;
@@ -268,21 +318,20 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-Your views then take the namespace in their names, as in `view("inspire::quote", data! { quote })`. An application may override one of your views by placing its own file in `resources/views/vendor/inspire`, such as `resources/views/vendor/inspire/quote.html`.
+Render namespaced views with `view("inspire::quote", data! { quote })`. Applications can override any package view by placing a file at `resources/views/vendor/inspire/quote.html`.
 
-The application's engine renders your `.html` views, so your package doesn't need the `minijinja` feature. Your tests do, so enable it in your dev-dependencies:
+Your package does not need to enable the `minijinja` feature for `.html` views in production, since the application provides the engine. Enable it in dev-dependencies for your package's own tests:
 
-```toml
-[dev-dependencies]
-laravel-rust = { path = "../rust-framework", default-features = false, features = ["minijinja"] }
+```shell
+cargo add --dev laravel-rust --no-default-features --features minijinja
 ```
 
-In debug mode, Laravel reads embedded files from your package's directory instead of the binary, so edits to your views show up without a rebuild. A new file still needs one.
+In debug builds, Laravel reads embedded files directly from your package directory so template edits appear without recompiling (adding a new file still requires a rebuild).
 
 <a name="assets"></a>
 ## Assets
 
-A package embeds its stylesheets, scripts, and images the same way, and Laravel serves them at `/vendor/<namespace>/<path>`. Register them through `app.routing()`:
+Embed stylesheets, scripts, and images with `laravel::embed!` and register them via `app.routing().assets(..)`. Laravel serves them under `/vendor/<namespace>/<path>`:
 
 ```rust
 use laravel::container::Registrar;
@@ -292,20 +341,20 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-Link to an asset with [`vendor_asset`](urls.md#package-assets), in Rust or in a view:
+Reference package assets using [`vendor_asset`](urls.md#package-assets) in Rust or templates:
 
 ```html
 <link rel="stylesheet" href="{{ vendor_asset("inspire", "inspire.css") }}">
 ```
 
-The URL includes a hash of the file, as in `/vendor/inspire/inspire.css?id=34b6aba9…`, so browsers may cache it and still pick up each new version. An application may replace one of your assets by placing its own file in `public/vendor/inspire`.
+Laravel appends a content hash query string (`/vendor/inspire/inspire.css?id=34b6aba9…`) for cache busting. Applications can override any asset by placing a replacement file in `public/vendor/inspire/`.
 
 <a name="building-assets-with-vite"></a>
 ### Building assets with Vite
 
-A package may build its JavaScript and CSS with its own Vite setup. Build them before you publish, include the built files in the crate, and embed them like any other assets. Applications that use your package don't need Node or Vite.
+If your package compiles JavaScript or CSS with Vite, build the assets before publishing, include the built directory in your published crate, and embed it with `laravel::embed!` so consuming applications do not need Node or Vite.
 
-For a single JavaScript entry point, this Vite 8 configuration builds `dist/app.js`, and `dist/style.css` if the entry imports CSS. The file names don't change between builds, so your views can link to them:
+For a single entry point, this Vite 8 configuration outputs deterministic filenames (`dist/app.js` and `dist/style.css`):
 
 ```js
 import { defineConfig } from 'vite';
@@ -328,9 +377,7 @@ export default defineConfig({
 });
 ```
 
-Import your stylesheet from the entry point, as in `import '../css/app.css'`. Set `base` to the URL your package serves its files from, so references to fonts and images resolve. With code splitting off, Vite bundles dynamic imports into `app.js` too, so use one entry point.
-
-Images, fonts, and workers may still be separate files, so embed the whole build directory. Register it in your provider, then link to the built files from your views:
+Import your CSS from the JavaScript entry point (`import '../css/app.css'`) and set `base` to `/vendor/<namespace>/` so relative font and image URLs resolve properly. Register the build directory and link the assets from your views:
 
 ```rust
 fn register(&self, app: &mut Registrar) {
@@ -346,14 +393,14 @@ fn register(&self, app: &mut Registrar) {
 <a name="including-the-build-in-the-published-crate"></a>
 #### Including the build in the published crate
 
-`embed!` reads the built files when an application compiles your package, so your published crate must include them, even if Git ignores `dist`. List every file your crate needs in the `include` list of your `[package]` section:
+Because `embed!` reads built files when an application compiles your package, explicitly include `dist/**` in `Cargo.toml` even if `.gitignore` ignores it:
 
 ```toml
 [package]
 include = ["src/**", "resources/views/**", "dist/**", "Cargo.toml", "README.md", "LICENSE"]
 ```
 
-Cargo doesn't run Vite for you. Build your assets before each release, then check that the package lists them:
+Before running `cargo publish`, build your frontend bundle with `npx vite build` and run `cargo package --list` to print every file Cargo will include in the published `.crate` archive. Confirm that `dist/app.js`, `dist/style.css`, and your views appear in the output (and that `node_modules/` does not):
 
 ```shell
 npx vite build
@@ -363,7 +410,7 @@ cargo package --list
 <a name="migrations"></a>
 ## Migrations
 
-If your package stores data, such as a billing package's invoices, it ships [migrations](migrations.md) that create its tables. Register them in `register` with `app.migrations()`, and the application's `migrate` command runs them along with the application's own, in name order:
+Packages that store database tables can ship [migrations](migrations.md) and register them via `app.migrations()`. Running `migrate` in an application executes package and application migrations together in filename order:
 
 ```rust
 use laravel::container::Registrar;
@@ -373,18 +420,19 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-`migrations!` embeds the migrations in `database/migrations` in the binary. Like an application, your package needs a `build.rs` that tells Cargo to rebuild when you add a migration:
+Because `laravel::db::migrations!` scans your `database/migrations` directory at compile time, Cargo will not automatically detect newly added migration files unless you instruct it to watch the directory. Add a `build.rs` file at the root of your package crate so Cargo recompiles whenever a migration file is added, edited, or renamed:
 
 ```rust
+// build.rs
 fn main() {
     println!("cargo::rerun-if-changed=database/migrations");
 }
 ```
 
 <a name="commands"></a>
-## Commands
+## Commands and scheduled tasks
 
-A package's [console commands](console.md#writing-commands) take services the same way an application's do:
+Packages can register their own [console commands](console.md#writing-commands) so applications gain new CLI commands as soon as the package's service provider is installed. Define a command function in your package with `#[command]`, injecting any services it needs with `Inject<T>`:
 
 ```rust
 use laravel::console::{Console, command};
@@ -399,15 +447,32 @@ pub async fn list_quotes(console: &mut Console, quotes: Inject<Quotes>) {
 }
 ```
 
-`app.discover(env!("CARGO_CRATE_NAME"))` registers your command functions, as the [Services](#services) section shows. Register a [command struct](console.md#command-structs) with `app.commands().add::<ListQuotes>()`. An application may replace one of your commands by registering its own command with the same name.
+To register your package's `#[command]` functions, call `app.discover(env!("CARGO_CRATE_NAME"))` inside your service provider's `register` method (or register [command structs](console.md#command-structs) explicitly with `app.commands().add::<ListQuotes>()`). If a consuming application defines a command with the same name, the application's command overrides the package's.
+
+If your package needs to run recurring background work, you can also register [scheduled tasks](scheduling.md) inside your service provider's `register` method via `app.schedule()`:
+
+```rust
+use laravel::container::Registrar;
+use laravel::foundation::ServiceProvider;
+
+impl ServiceProvider for BillingServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        app.schedule()
+            .command("billing:sync-invoices")
+            .daily_at("08:00");
+    }
+}
+```
+
+Scheduled package tasks run automatically whenever the consuming application runs its scheduler.
 
 <a name="errors"></a>
 ## Errors
 
-When a customer's card is declined, your package's error should reach the browser as a `402`, not a `500`. Give your package's expected errors their status with [`#[derive(Status)]`](errors.md#errors-with-their-own-status), so applications don't have to register each type:
+Attach HTTP status codes to your package's domain errors using [`#[derive(Status)]`](errors.md#errors-with-their-own-status) so consuming applications do not have to map each error manually:
 
 ```rust
-use laravel::exceptions::Status;
+use laravel::errors::Status;
 
 #[derive(Debug, thiserror::Error, Status)]
 #[error("The card was declined.")]
@@ -415,12 +480,43 @@ use laravel::exceptions::Status;
 pub struct CardDeclined;
 ```
 
-For the rest of your error handling, use `app.exceptions()`, the same `Exceptions` builder that an application's `with_exceptions` receives. There, `status::<E>(..)` gives a status to an error type from another crate, and a [renderer](errors.md#rendering-errors) may render your errors. The application's `with_exceptions` runs afterwards, so its settings win for the same error type.
+For additional error handling, use `app.errors()` inside your service provider's `register` method (which exposes the same `Errors` builder as an application's `with_errors`). For example, a billing package might suppress logging for expected declines, keep sensitive payment fields out of flashed old input, and render a structured JSON response for API requests:
+
+```rust
+use laravel::container::Registrar;
+use laravel::foundation::ServiceProvider;
+use laravel::prelude::*;
+use serde_json::json;
+
+impl ServiceProvider for BillingServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        let errors = app.errors();
+
+        errors.dont_report::<CardDeclined>();
+        errors.dont_flash(["card.number", "card.cvc"]);
+
+        errors.render(|error: &CardDeclined, request, status| {
+            if !request.wants_json() {
+                return None;
+            }
+
+            let body = json!({
+                "error": "card_declined",
+                "message": error.to_string(),
+            });
+
+            Some((status, Json(body)).into_response())
+        });
+    }
+}
+```
+
+Consuming applications run their own `with_errors` callback after all providers, so application status mappings and renderers always take precedence over a package's defaults for the same error type.
 
 <a name="logging"></a>
 ## Logging
 
-A package may send the application's logs to a destination of its own, such as an error tracker, by adding a `tracing` layer through `app.logging()`. Add the layer only when its setting is on:
+Packages can attach custom `tracing` layers (such as an error tracker or telemetry exporter) through `app.logging()`:
 
 ```rust
 use laravel::container::Registrar;
@@ -432,28 +528,12 @@ fn register(&self, app: &mut Registrar) {
 }
 ```
 
-Here, `TelemetryConfig` is the package's config section, and `telemetry_layer` builds its layer. The layer receives every event that the application's log channels receive. See [Sending logs elsewhere](logging.md#sending-logs-elsewhere) for more.
-
-<a name="head-metadata"></a>
-## Head metadata
-
-To add tags of your own to every page, such as a theme color, merge them into the [head metadata](head.md) defaults through `app.head()`:
-
-```rust
-use laravel::container::Registrar;
-use laravel::head::Head;
-
-fn register(&self, app: &mut Registrar) {
-    app.head().defaults(Head::new().theme_color("#ffffff"));
-}
-```
-
-The application's `with_head` runs after every package, so its settings win.
+To learn how to build and filter custom `tracing` layers, check out [sending logs elsewhere](logging.md#sending-logs-elsewhere) in the logging guide.
 
 <a name="checks-at-boot"></a>
 ## Checks at boot
 
-A provider's `boot` method runs when the application boots, and returning an error stops the application from starting. Use it to catch a configuration mistake at deploy time, rather than on the first request. When its header is on, the quotes package refuses to start if a quote can't be sent in a header:
+Returning an error from `boot` prevents the application from starting, catching misconfigurations at deploy time rather than on the first request:
 
 ```rust
 use laravel::container::Container;
@@ -466,38 +546,149 @@ async fn boot(&self, app: &Container) -> laravel::Result<()> {
 
     let quotes = app.resolve::<Quotes>().await?;
 
-    if let Some(quote) = quotes.all().iter().find(|quote| HeaderValue::from_str(quote).is_err()) {
-        return Err(laravel::abort_with(500, format!("The quote `{quote}` can't be sent in a header.")));
+    if let Some(quote) = quotes
+        .all()
+        .iter()
+        .find(|quote| HeaderValue::from_str(quote).is_err())
+    {
+        return Err(laravel::abort_with(
+            500,
+            format!("The quote `{quote}` can't be sent in a header."),
+        ));
     }
 
     Ok(())
 }
 ```
 
-The startup error names your provider, so the developer knows which package to look at.
+The startup error names your provider so developers can immediately identify the failing package. Reserve `boot` for startup checks like this; keep registrations in `register` and service initialization in service factories.
 
 <a name="testing-packages"></a>
 ## Testing packages
 
-A package's tests build a small application around the package, the same way a real application uses it:
+Place your package's integration tests in the `tests/` directory at the root of your package crate (for example, `tests/package.rs`). Because Cargo compiles files in `tests/` as separate crates, your tests exercise your package through its public API as a consuming application will.
+
+If your tests need a Laravel feature your package does not enable in `[dependencies]` (such as `minijinja` for rendering `.html` views), add it under `[dev-dependencies]` in `Cargo.toml` so it is never pulled into applications that install your package:
+
+```toml
+# Cargo.toml
+[dev-dependencies]
+laravel-rust = { version = "0.1", default-features = false, features = ["minijinja"] }
+```
+
+Unlike an application, a package does not have a `src/app.rs` or `src/testing.rs`. Instead, define `configure` and `create` helpers in `tests/package.rs` that build a minimal test application with `for_testing(env!("CARGO_MANIFEST_DIR"))` and register your service provider, then pass `create` to `#[laravel::test(app = create)]`:
 
 ```rust
+// tests/package.rs
+use example_package::{InspireConfig, InspireServiceProvider};
+use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use example_package::InspireServiceProvider;
 
-fn app() -> Application {
+fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_providers(|providers| {
             providers.add(InspireServiceProvider);
         })
-        .create()
 }
 
-#[laravel::test(app = app)]
-async fn the_package_route_responds_with_a_quote(app: Application) {
-    app.get("/inspire").await.assert_ok();
+fn create() -> Application {
+    configure().create()
+}
+
+#[laravel::test(app = create)]
+async fn the_package_route_and_assets_work(app: Application) {
+    let response = app.get("/inspire").await;
+
+    response.assert_ok();
+    assert!(response.header("x-inspiration").is_some());
+
+    app.get("/vendor/inspire/inspire.css")
+        .await
+        .assert_ok()
+        .assert_header("content-type", "text/css");
 }
 ```
 
-`#[laravel::test(app = app)]` builds the application with your `app` function, boots it, and runs the test in its context. `for_testing` gives the application a fixed environment, an encryption key, and an in-memory session and cache. To test your package with a setting changed, change it the way an application would, with `with_config`, or with `with_envs([("INSPIRE_HEADER", "false")])`. See [Testing](testing.md) for everything the test client can do.
+`#[laravel::test(app = create)]` calls `create()` for every test so each test boots an isolated application in the `testing` environment with a fresh encryption key and in-memory fallbacks for unset settings. Extract the helper rather than sharing a single booted `Application` across tests: giving each test its own application keeps sessions, caches, clocks, fakes, and configuration overrides isolated so tests run safely in parallel.
+
+Returning an `ApplicationBuilder` from `configure()` gives you one place to set shared test defaults, such as `.with_envs(..)` for test environment variables, `.refresh_database()` for packages that ship [migrations](#migrations), or host application routes via `.with_routing(..)` to verify package middleware and injected services:
+
+```rust
+use example_package::{InspireServiceProvider, Quotes};
+use laravel::container::Inject;
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+
+fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(InspireServiceProvider);
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/host", async |quotes: Inject<Quotes>| {
+                    quotes.all().join("\n")
+                });
+            });
+        })
+}
+```
+
+When your test suite grows across multiple files under `tests/`, Cargo compiles each file as its own crate. Move `configure()` and `create()` into `tests/common/mod.rs` as `pub` functions, declare `mod common;` in each test file, and pass `common::create` to `#[laravel::test]`:
+
+```rust
+// tests/middleware.rs
+mod common;
+
+use laravel::testing::prelude::*;
+
+#[laravel::test(app = common::create)]
+async fn web_responses_include_the_inspiration_header(app: Application) {
+    let response = app.get("/host").await;
+
+    response.assert_ok();
+    assert!(response.header("x-inspiration").is_some());
+}
+```
+
+When a single test needs custom environment variables or configuration overrides, omit the `Application` argument on `#[laravel::test]` and build the customized application from `configure()` inside the test:
+
+```rust
+#[laravel::test]
+async fn disabling_the_header_skips_the_middleware() {
+    let response = configure()
+        .with_envs([("INSPIRE_HEADER", "false")])
+        .create()
+        .get("/inspire")
+        .await;
+
+    response.assert_ok();
+    assert_eq!(response.header("x-inspiration"), None);
+}
+```
+
+Similarly, to test a [boot check](#checks-at-boot) that should reject invalid configuration, call `.create().boot().await` directly and assert that booting fails:
+
+```rust
+#[laravel::test]
+async fn invalid_quotes_stop_the_application_from_booting() {
+    let error = configure()
+        .with_config(|config, _| {
+            config.set(InspireConfig {
+                header: true,
+                quotes: vec!["Line one\nLine two".to_owned()],
+            });
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail")
+        .to_string();
+
+    assert!(error.contains("can't be sent in a header"));
+}
+```
+
+Run your package's test suite with `cargo test`. To explore additional HTTP assertions, authentication helpers, and subsystem fakes, check out the [testing guide](testing.md).

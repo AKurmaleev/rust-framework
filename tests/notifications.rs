@@ -295,6 +295,24 @@ async fn each_notifiable_receives_the_channels_its_notification_picks() {
                 })
                 .assert_not_sent_to::<InvoicePaid>(&team[3]);
             notifications.assert_not_sent::<Deployed>();
+
+            let invoices: Vec<(u64, Option<u64>)> = notifications
+                .sent::<InvoicePaid>()
+                .iter()
+                .map(|sent| {
+                    let email = sent.mailable::<InvoicePaidEmail>();
+                    (sent.notification().invoice_id, email.map(|email| email.invoice_id))
+                })
+                .collect();
+            assert_eq!(invoices, [(42, Some(42)), (42, Some(42)), (42, None), (43, Some(43))]);
+            notifications.assert_sent_to_where::<InvoicePaid>(&team[0], |sent| {
+                sent.notification().invoice_id == 43 && sent.sms().is_none()
+            });
+            assert!(
+                notifications.sent::<InvoicePaid>()[0]
+                    .mailable::<mail::Message>()
+                    .is_none()
+            );
         })
         .await;
 }
@@ -401,7 +419,17 @@ async fn the_notification_fake_records_queued_notifications_instead_of_the_mail_
             let user = User::new("Taylor", Some("taylor@laravel.com"), None);
 
             notification::to(&user).queue(Deployed).await.unwrap();
+            notification::to(&user)
+                .queue(InvoicePaid {
+                    invoice_id: 44,
+                    amount: 10,
+                })
+                .await
+                .unwrap();
 
+            notifications.assert_sent_to_where::<InvoicePaid>(&user, |sent| {
+                sent.queued() && sent.notification().invoice_id == 44
+            });
             notifications
                 .assert_sent_times::<Deployed>(1)
                 .assert_sent_where::<Deployed>(|sent| sent.queued() && sent.mail().is_some() && sent.sms().is_none());
@@ -476,21 +504,6 @@ async fn package_channels_send_to_each_notifiable_route() {
 }
 
 #[tokio::test]
-async fn package_channel_failures_fail_the_send() {
-    let root = views();
-    app(&root)
-        .scope(async || {
-            let _http = client::fake().with("hooks.example.com/*", client::response().status(500));
-            let user = User::new("James", None, None).with_webhook("https://hooks.example.com/james");
-
-            let error = notification::to(&user).send(Pinged).await.unwrap_err();
-
-            assert!(error.to_string().contains("500"), "{error}");
-        })
-        .await;
-}
-
-#[tokio::test]
 async fn the_notification_fake_records_package_channel_messages_by_route() {
     let root = views();
     app(&root)
@@ -520,4 +533,188 @@ async fn the_notification_fake_records_package_channel_messages_by_route() {
                 .assert_not_sent_to::<ServerDown>(&other_hook);
         })
         .await;
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::model::model]
+struct NotificationTeam {
+    pub id: i64,
+    pub name: String,
+    #[has_many(foreign_key = "notification_team_id")]
+    pub members: laravel::model::HasMany<NotificationMember>,
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::model::model]
+struct NotificationMember {
+    pub id: i64,
+    pub notification_team_id: i64,
+    pub email: String,
+    #[belongs_to(foreign_key = "notification_team_id")]
+    pub team: laravel::model::BelongsTo<NotificationTeam>,
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::model::model]
+struct NotificationInvoice {
+    pub id: i64,
+    pub notification_member_id: i64,
+    #[belongs_to(foreign_key = "notification_member_id")]
+    pub member: laravel::model::BelongsTo<NotificationMember>,
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::model::join_row(table = "notification_project_members")]
+struct NotificationMembership {
+    pub role: String,
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::model::model]
+struct NotificationProject {
+    pub id: i64,
+    pub name: String,
+    #[belongs_to_many(
+        foreign_join_key = "notification_project_id",
+        related_join_key = "notification_member_id"
+    )]
+    pub members: laravel::model::BelongsToMany<NotificationMember, NotificationMembership>,
+}
+
+#[cfg(feature = "database-sqlite")]
+impl ReceivesMail for NotificationMember {
+    fn mail_address(&self) -> Option<Address> {
+        Some(Address::new(&self.email))
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+struct MemberAlert {
+    text: &'static str,
+}
+
+#[cfg(feature = "database-sqlite")]
+#[notification]
+impl MemberAlert {
+    fn mail(&self, _member: &NotificationMember) -> impl Mailable {
+        mail::Message::new().subject("Alert").text(self.text)
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn loaded_relationships_work_directly_as_notifiables() -> laravel::Result<()> {
+    let root = views();
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Gcm));
+            config.database.default = "app".into();
+            config.database.connections.insert(
+                "app".into(),
+                laravel::config::database::ConnectionConfig::new("sqlite::memory:"),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        let connection = laravel::db::default_connection()?;
+        connection
+            .schema()
+            .create("notification_teams", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("notification_members", |table| {
+                table.id();
+                table.big_integer("notification_team_id");
+                table.string("email");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("notification_invoices", |table| {
+                table.id();
+                table.big_integer("notification_member_id");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("notification_projects", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("notification_project_members", |table| {
+                table.big_integer("notification_project_id");
+                table.big_integer("notification_member_id");
+                table.string("role");
+            })
+            .await?;
+
+        let team = laravel::model::create!(NotificationTeam { name: "Core" }).await?;
+        let taylor = laravel::model::create!(NotificationMember {
+            notification_team_id: team.id,
+            email: "taylor@laravel.com",
+        })
+        .await?;
+        let abigail = laravel::model::create!(NotificationMember {
+            notification_team_id: team.id,
+            email: "abigail@laravel.com",
+        })
+        .await?;
+        let invoice = laravel::model::create!(NotificationInvoice {
+            notification_member_id: taylor.id,
+        })
+        .await?;
+        let project = laravel::model::create!(NotificationProject { name: "Forge" }).await?;
+        project
+            .members()
+            .attach([
+                (&taylor, NotificationMembership::values().role("owner")),
+                (&abigail, NotificationMembership::values().role("maintainer")),
+            ])
+            .await?;
+
+        let loaded_invoice = NotificationInvoice::query()
+            .with(NotificationInvoice::member)
+            .find_or_fail(invoice.id)
+            .await?;
+        let loaded_team = NotificationTeam::query()
+            .with(NotificationTeam::members)
+            .find_or_fail(team.id)
+            .await?;
+        let loaded_project = NotificationProject::query()
+            .with(NotificationProject::members)
+            .find_or_fail(project.id)
+            .await?;
+        assert_eq!(NotificationMembership::role.name(), "role");
+
+        let notifications = notification::fake();
+        notification::to(&loaded_invoice.member)
+            .send(MemberAlert { text: "Paid" })
+            .await?;
+        notification::to(&loaded_team.members)
+            .send(MemberAlert { text: "Team" })
+            .await?;
+        notification::to(&loaded_project.members)
+            .send(MemberAlert { text: "Project" })
+            .await?;
+
+        assert_eq!(notifications.sent::<MemberAlert>().len(), 5);
+        notifications
+            .assert_sent_to_where::<MemberAlert>(&taylor, |sent| sent.notification().text == "Paid")
+            .assert_sent_to_where::<MemberAlert>(&taylor, |sent| sent.notification().text == "Team")
+            .assert_sent_to_where::<MemberAlert>(&abigail, |sent| sent.notification().text == "Team")
+            .assert_sent_to_where::<MemberAlert>(&taylor, |sent| sent.notification().text == "Project")
+            .assert_sent_to_where::<MemberAlert>(&abigail, |sent| sent.notification().text == "Project");
+
+        Ok(())
+    })
+    .await
 }

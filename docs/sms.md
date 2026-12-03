@@ -27,7 +27,7 @@ Laravel reads its SMS configuration from these environment variables:
 | `SMS_FROM` | The number, short code, or sender ID that messages come from | None |
 | `SMS_QUEUE_CONNECTION`, `SMS_QUEUE` | Where [queued messages](#queueing-messages) go | The default queue connection and queue |
 
-The default `log` sender sends nothing, so a new application can't text anyone until you choose Telnyx. It logs each message's recipient at `info` and its text at `debug`. To read the text in development, such as a sign-in code you need to type in, raise the level for SMS:
+By default, Laravel uses the `log` sender so new applications never send real text messages until you configure Telnyx. It logs each recipient at `info` and the message body at `debug`. To view message bodies locally, such as sign-in codes during development, raise the log level for SMS:
 
 ```ini
 LOG_LEVEL=info,laravel::sms=debug
@@ -49,10 +49,9 @@ Telnyx needs to know which number a message comes from, so set `SMS_FROM`, `TELN
 `send` returns once Telnyx accepts a message, but a carrier may still refuse to deliver it. US carriers, for example, block messages from numbers that aren't registered for 10DLC. You'll find those failures in the message's status in the Telnyx portal, not in an error from `send`.
 
 <a name="adding-senders"></a>
-<a name="choosing-a-sender"></a>
 ### Adding senders
 
-Your application may need a second Telnyx account or messaging profile, say to keep on-call alerts apart from customer messages. You may add a named sender for it in `src/app.rs`:
+If your application needs a second Telnyx account or messaging profile, such as separating on-call alerts from customer messages, register a named sender in `src/app.rs`:
 
 ```rust
 use laravel::config::sms::Telnyx;
@@ -70,7 +69,7 @@ Application::configure()
     })
 ```
 
-A sender's `from` replaces `SMS_FROM` for its messages. Without one, the sender sends from `SMS_FROM`. A message that [sets its own number](#sending-messages) wins over both.
+A sender's `from` number replaces `SMS_FROM` for its messages, falling back to `SMS_FROM` when unset. Setting a number [on the message itself](#sending-messages) overrides both.
 
 To send through the `alerts` sender, name it with `sender`. It works with `send` and `queue`:
 
@@ -83,9 +82,10 @@ sms::to("+15555550123").sender("alerts").send("The deploy finished.").await?;
 <a name="sending-messages"></a>
 ## Sending messages
 
-To send a text message, pass the recipient's number to `sms::to`, then pass the text to `send`. Say your application has an `Order` [model](models.md), and your users table has a nullable `phone` column. This handler texts the customer when their order ships:
+To send a text message, pass the recipient's number to `sms::to` and the body to `send`. For example, suppose your application has an `Order` [model](models.md) and a nullable `phone` column on `users`:
 
 ```rust
+use laravel::prelude::*;
 use laravel::sms;
 
 pub async fn ship(Params(id): Params<i64>) -> laravel::Result<Redirect> {
@@ -112,19 +112,19 @@ sms::to("+15555550123")
     .await?;
 ```
 
-Laravel checks the message before it sends anything, so an invalid number or an empty text fails at the `send` call, before the request reaches Telnyx. It doesn't shorten or split the text. Telnyx splits a long message into parts and charges for each part. A message of up to 160 characters fits in one part, or up to 70 when it contains emoji or other characters outside the GSM alphabet, so keep sign-in codes and alerts short.
+Laravel validates the recipient and body before calling Telnyx, so an invalid number or empty message fails immediately at the `send` call. Messages are not automatically truncated: Telnyx splits long messages into multiple segments and bills per segment (up to 160 characters for GSM text, or 70 characters when emoji or non-GSM characters are included), so keep alerts and verification codes concise.
 
 <a name="phone-numbers"></a>
 ### Phone numbers
 
-A recipient is a phone number in E.164 form, with its leading `+` and country code, such as `+15555550123`. `to` accepts a `&str`, a `String`, or a `PhoneNumber`. Laravel removes spaces, dashes, dots, and parentheses, so `+1 (555) 555-0123` works too.
+Recipient phone numbers must be in E.164 format with a leading `+` and country code, such as `+15555550123`. `sms::to` accepts `&str`, `String`, or `PhoneNumber` and strips formatting characters such as spaces, dashes, dots, and parentheses (so `+1 (555) 555-0123` is valid).
 
-A number without a country code, such as `555-0123`, fails the send, because the same national number exists in many countries. Store numbers in E.164 form when users enter them, rather than fixing them up when you send.
+Numbers without a country code (such as `555-0123`) fail validation because national numbers are ambiguous across countries, so store user phone numbers in E.164 format when collected.
 
 <a name="queueing-messages"></a>
 ### Queueing messages
 
-Waiting on Telnyx slows down the response, and a send that fails because Telnyx is briefly down fails the request too. `queue` sends the message from a [queue worker](queues.md#running-the-worker) instead, which retries it when the provider fails. Before you await it, you may delay the message and choose where its job goes:
+Sending SMS synchronously during a request adds external network latency and ties the request's success to Telnyx availability. Call `queue` instead to deliver messages through a [queue worker](queues.md#running-the-worker) with automatic retries on failure. Before awaiting, you may delay delivery or pick a specific queue:
 
 ```rust
 use laravel::sms;
@@ -151,13 +151,21 @@ use laravel::testing::prelude::*;
 
 #[laravel::test]
 async fn customers_hear_when_their_order_ships(app: Application) -> laravel::Result<()> {
-    let user = create!(User { name: "Taylor", email: "taylor@laravel.com", password: "password", phone: "+15555550123" }).await?;
+    let user = create!(User {
+        name: "Taylor",
+        email: "taylor@laravel.com",
+        password: "password",
+        phone: "+15555550123",
+    })
+    .await?;
     let order = create!(Order { user_id: user.id, total: 2500 }).await?;
     let sms = sms::fake();
 
-    app.post(&format!("/orders/{}/ship", order.id)).await.assert_redirect();
+    app.post(format!("/orders/{}/ship", order.id)).await.assert_redirect();
 
-    sms.assert_sent_where(|message| message.to() == "+15555550123" && message.text().contains("has shipped"));
+    sms.assert_sent_where(|message| {
+        message.to() == "+15555550123" && message.text().contains("has shipped")
+    });
 
     Ok(())
 }

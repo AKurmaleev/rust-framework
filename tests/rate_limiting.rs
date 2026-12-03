@@ -108,13 +108,37 @@ async fn throttle_teams(request: Request, next: Next) -> laravel::Result<Respons
         Some(team) => {
             let team = team.to_owned();
             Throttle::new(Limit::per_minute(2))
-                .bucket(format!("team:{team}"))
-                .global()
+                .by(format!("team:{team}"))
                 .handle(request, next)
                 .await
         }
         None => Throttle::new(Limit::per_minute(1)).handle(request, next).await,
     }
+}
+
+/// Throttles each team in its own named bucket at the limit the `x-limit` header names.
+#[middleware]
+async fn throttle_team_exports(request: Request, next: Next) -> laravel::Result<Response> {
+    let team = request.header("x-team").unwrap_or("default").to_owned();
+
+    Throttle::new(Limit::per_minute(2))
+        .bucket("exports")
+        .by(format!("team:{team}"))
+        .handle(request, next)
+        .await
+}
+
+/// Throttles every request in one bucket, at the limit the `x-limit` header names, as a limit that
+/// comes from a team's plan does.
+#[middleware]
+async fn throttle_plan(request: Request, next: Next) -> laravel::Result<Response> {
+    let max = request.header("x-limit").and_then(|max| max.parse().ok()).unwrap_or(1);
+
+    Throttle::new(Limit::per_minute(max))
+        .bucket("plan")
+        .global()
+        .handle(request, next)
+        .await
 }
 
 fn app() -> Application {
@@ -129,8 +153,8 @@ fn app() -> Application {
         .with_auth(|auth, _| {
             auth.session::<Users>();
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions.render(|error: &TooManyAttempts, request, status| {
+        .with_errors(|errors, _| {
+            errors.render(|error: &TooManyAttempts, request, status| {
                 (request.path() == "/custom")
                     .then(|| (status, format!("Wait {:?}", error.retry_after())).into_response())
             });
@@ -157,6 +181,8 @@ fn app() -> Application {
                     .get("/second-and-minute", ok)
                     .middleware(Throttle::new(Limit::per_second(1)).and(Limit::per_minute(3)));
                 route.get("/teams", ok).middleware(throttle_teams);
+                route.get("/team-exports", ok).middleware(throttle_team_exports);
+                route.get("/plan", ok).middleware(throttle_plan);
                 route.middleware(Throttle::new(Limit::per_minute(100))).group(|route| {
                     route.get("/nested", ok).middleware(Throttle::new(Limit::per_minute(2)));
                     route.get("/unthrottled", ok).without_middleware::<Throttle>();
@@ -416,6 +442,23 @@ async fn a_middleware_function_chooses_the_limit_for_each_request() {
         .assert_status(429);
     app.get("/teams").header("x-team", "blue").await.assert_ok();
 
+    // A separate bucket with the same `by` key gets its own counter.
+    app.get("/team-exports")
+        .header("x-team", "red")
+        .with_ip([10, 0, 0, 1])
+        .await
+        .assert_ok();
+    app.get("/team-exports")
+        .header("x-team", "red")
+        .with_ip([10, 0, 0, 2])
+        .await
+        .assert_ok();
+    app.get("/team-exports")
+        .header("x-team", "red")
+        .with_ip([10, 0, 0, 3])
+        .await
+        .assert_status(429);
+
     for _ in 0..5 {
         app.get("/teams")
             .header("x-team", "admins")
@@ -426,6 +469,22 @@ async fn a_middleware_function_chooses_the_limit_for_each_request() {
 
     app.get("/teams").await.assert_ok();
     app.get("/teams").await.assert_status(429);
+}
+
+#[tokio::test]
+async fn a_bucket_keeps_the_share_of_its_limit_used_when_the_limit_changes() {
+    let app = app();
+
+    for _ in 0..2 {
+        app.get("/plan").header("x-limit", "4").await.assert_ok();
+    }
+
+    app.get("/plan")
+        .header("x-limit", "2")
+        .await
+        .assert_ok()
+        .assert_header("x-ratelimit-remaining", "0");
+    app.get("/plan").header("x-limit", "2").await.assert_status(429);
 }
 
 #[tokio::test]
@@ -531,7 +590,7 @@ async fn check_hit_and_clear_count_only_the_attempts_the_caller_chooses() -> lar
         assert_eq!(too_many.retry_after().as_secs(), 20);
         assert!(rate_limit::check("login:other", limit).await?.is_ok());
 
-        rate_limit::clear("login:taylor", limit).await?;
+        rate_limit::clear("login:taylor").await?;
         assert_eq!(rate_limit::check("login:taylor", limit).await?.unwrap().remaining(), 3);
 
         let quota = rate_limit::attempt("login:taylor", limit).await??;
@@ -597,4 +656,35 @@ async fn a_throttle_in_global_middleware_counts_every_request() {
 #[should_panic(expected = "a rate limit must allow at least one attempt")]
 fn a_limit_allows_at_least_one_attempt() {
     let _ = Limit::per_minute(0);
+}
+
+#[tokio::test]
+async fn throttle_convenience_constructors_match_limit_constructors() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .get("/minute", || async { "ok" })
+                    .middleware(Throttle::per_minute(2));
+                route
+                    .get("/second", || async { "ok" })
+                    .middleware(Throttle::per_second(1));
+                route.get("/hour", || async { "ok" }).middleware(Throttle::per_hour(1));
+                route.get("/day", || async { "ok" }).middleware(Throttle::per_day(1));
+                route
+                    .get("/span", || async { "ok" })
+                    .middleware(Throttle::per(1, 5.minutes()));
+            });
+        })
+        .create();
+
+    app.get("/api/minute").await.assert_ok();
+    app.get("/api/minute").await.assert_ok();
+    app.get("/api/minute").await.assert_status(429);
+
+    for path in ["/api/second", "/api/hour", "/api/day", "/api/span"] {
+        app.get(path).await.assert_ok();
+        app.get(path).await.assert_status(429);
+    }
 }

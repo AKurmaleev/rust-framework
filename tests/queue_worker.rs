@@ -9,8 +9,10 @@ use laravel::event::Event;
 use laravel::queue::Queueable;
 use laravel::queue::events::{JobFailed, JobProcessed};
 use laravel::queue::{Attempt, JobId, QueueSizes, job};
+use laravel::rate_limit::{self, Limit};
 use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use laravel::time::{Timestamp, ToSpan};
+use serde_json::json;
 
 use crate::queue::Records;
 use crate::queue::database::{create_failed_table, create_table};
@@ -48,6 +50,18 @@ impl Reject {
 }
 
 #[derive(Queueable)]
+struct Transcode;
+
+#[job(tries = 2)]
+impl Transcode {
+    async fn handle(self) -> laravel::Result<()> {
+        laravel::context::add("step", "transcoding");
+
+        Err(laravel::abort_with(500, "the codec is missing"))
+    }
+}
+
+#[derive(Queueable)]
 struct Poll;
 
 #[job(queue = "polls")]
@@ -65,6 +79,41 @@ struct PollForAnHour;
 impl PollForAnHour {
     async fn handle(self, attempt: &Attempt) {
         attempt.release(30.seconds());
+    }
+}
+
+#[derive(Queueable)]
+struct SendNewsletter;
+
+#[job(queue = "newsletters", retry_for = 1.hours())]
+impl SendNewsletter {
+    async fn handle(self, records: Inject<Records>) -> laravel::Result<()> {
+        rate_limit::attempt("newsletter", Limit::per_minute(1)).await??;
+        records.push("newsletter sent");
+
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+struct SendNewsletterSoon;
+
+#[job(queue = "newsletters", retry_for = 30.seconds())]
+impl SendNewsletterSoon {
+    async fn handle(self) -> laravel::Result<()> {
+        rate_limit::attempt("newsletter", Limit::per_minute(1)).await??;
+
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+struct ChargeCard;
+
+#[job(retry_for = 1.minutes(), backoff = 45.seconds())]
+impl ChargeCard {
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::abort_with(503, "the payment gateway is down"))
     }
 }
 
@@ -147,7 +196,21 @@ impl Hold {
 #[derive(Default)]
 struct Seen(Records);
 
+/// The errors the application reported, each with the `step` context value it was reported with.
+#[derive(Clone, Default)]
+struct Reported(std::sync::Arc<Records>);
+
 const NOW: i64 = 1_800_000_000;
+
+/// The time `seconds` after the epoch.
+fn at(seconds: i64) -> Timestamp {
+    Timestamp::from_second(seconds).unwrap()
+}
+
+/// The time `seconds` after the epoch as an SQL literal.
+fn sql_at(seconds: i64) -> String {
+    format!("'{}'", at(seconds).strftime("%Y-%m-%dT%H:%M:%S+00:00"))
+}
 
 async fn application(url: impl Into<String>) -> Application {
     application_with(url, |_| {}).await
@@ -155,6 +218,7 @@ async fn application(url: impl Into<String>) -> Application {
 
 async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Config) + 'static) -> Application {
     let url = url.into();
+    let reported = Reported::default();
     let app = Application::configure()
         .replace_env(Env::default())
         .with_config(move |config, _| {
@@ -166,11 +230,21 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
                 .connections
                 .insert("primary".into(), ConnectionConfig::new(url));
         })
-        .with_services(|services| {
-            services.instance(Records::default());
-            services.instance(Seen::default());
-            services.instance(Meeting::default());
-            services.instance(Gate::default());
+        .with_services({
+            let reported = reported.clone();
+            move |services| {
+                services.instance(Records::default());
+                services.instance(Seen::default());
+                services.instance(Meeting::default());
+                services.instance(Gate::default());
+                services.instance(reported);
+            }
+        })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| {
+                let step = laravel::context::get::<String>("step");
+                reported.0.push(format!("{error} with step {step:?}"));
+            });
         })
         .with_events(|events, _| {
             events.listen(|event: Event<JobProcessed>, seen: Inject<Seen>| async move {
@@ -239,8 +313,8 @@ async fn statement(app: &Application, sql: &str) {
 struct Row {
     queue: String,
     attempts: i64,
-    reserved_at: Option<i64>,
-    available_at: i64,
+    reserved_at: Option<Timestamp>,
+    available_at: Timestamp,
 }
 
 async fn rows(app: &Application) -> Vec<Row> {
@@ -277,6 +351,10 @@ async fn records(app: &Application) -> Vec<String> {
     app.resolve::<Records>().await.all()
 }
 
+async fn reported(app: &Application) -> Vec<String> {
+    app.resolve::<Reported>().await.0.all()
+}
+
 async fn seen(app: &Application) -> Vec<String> {
     app.resolve::<Seen>().await.0.all()
 }
@@ -286,12 +364,12 @@ fn row(queue: &str, attempts: i64, available_in: i64) -> Row {
         queue: queue.into(),
         attempts,
         reserved_at: None,
-        available_at: NOW + available_in,
+        available_at: at(NOW + available_in),
     }
 }
 
 async fn worker_contract(app: &Application) {
-    let flaky = "integration::queue_worker::Flaky";
+    let flaky = "queue::queue_worker::Flaky";
     let first = dispatch(app, Flaky { id: 1, failures: 2 }).await;
     let second = dispatch(app, Flaky { id: 2, failures: 5 }).await;
 
@@ -380,7 +458,7 @@ async fn worker_contract(app: &Application) {
     dispatch(app, Poll).await;
     statement(
         app,
-        &format!("UPDATE jobs SET attempts = 1, reserved_at = {}", NOW - 120),
+        &format!("UPDATE jobs SET attempts = 1, reserved_at = {}", sql_at(NOW - 120)),
     )
     .await;
     let result = work(app, "--queue=default,polls").await;
@@ -429,7 +507,11 @@ async fn worker_contract(app: &Application) {
 async fn wait_for_reservation(app: &Application, expected: impl Fn(i64) -> bool) -> i64 {
     let reserved_at = async {
         loop {
-            if let Some(reserved_at) = rows(app).await.first().and_then(|row| row.reserved_at)
+            if let Some(reserved_at) = rows(app)
+                .await
+                .first()
+                .and_then(|row| row.reserved_at)
+                .map(Timestamp::as_second)
                 && expected(reserved_at)
             {
                 return reserved_at;
@@ -470,14 +552,17 @@ async fn sizes_contract(app: &Application) {
     dispatch(app, Note("abandoned".into())).await;
     statement(
         app,
-        &format!("UPDATE jobs SET attempts = 1, reserved_at = {NOW} WHERE payload LIKE '%running%'"),
+        &format!(
+            "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%running%'",
+            sql_at(NOW)
+        ),
     )
     .await;
     statement(
         app,
         &format!(
             "UPDATE jobs SET attempts = 1, reserved_at = {} WHERE payload LIKE '%abandoned%'",
-            NOW - 120
+            sql_at(NOW - 120)
         ),
     )
     .await;
@@ -514,17 +599,17 @@ async fn sqlite_workers_retry_fail_and_recover_jobs() {
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_queues_push_and_work_jobs() {
-    let url = std::env::var("OMEGA_TEST_POSTGRES_URL").unwrap();
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap();
     database_contracts(url).await;
 }
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_queues_push_and_work_jobs() {
-    let url = std::env::var("OMEGA_TEST_MYSQL_URL").unwrap();
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL").unwrap();
     database_contracts(url).await;
 }
 
@@ -566,13 +651,7 @@ mod sqlite {
             "Processing jobs from `database:high`, `database:low`. Press Ctrl+C to stop.",
         );
         assert_eq!(records(&app).await, ["high 1", "high 2", "low 1"]);
-        assert_eq!(
-            result
-                .error_output()
-                .matches("integration::queue_worker::Note  ")
-                .count(),
-            3
-        );
+        assert_eq!(result.error_output().matches("queue::queue_worker::Note  ").count(), 3);
         assert_eq!(rows(&app).await, [row("low", 0, 0)]);
     }
 
@@ -591,6 +670,44 @@ mod sqlite {
         assert_eq!(failures[0].error, "the job ran longer than its timeout of 100ms");
     }
 
+    /// An attempt that will retry logs a warning with the job and its error, and only the last
+    /// failure is reported, with the context values the job added.
+    #[tokio::test]
+    async fn a_job_warns_on_each_retry_and_reports_only_its_last_failure() {
+        let (_directory, url) = sqlite("queue-reported-context");
+        let app = application(url).await;
+        dispatch(&app, Transcode).await;
+
+        let (lines, _guard) = crate::support::Lines::capture();
+        work(&app, "").await.assert_successful();
+        assert_eq!(
+            reported(&app).await,
+            ["the codec is missing with step Some(\"transcoding\")"]
+        );
+        let retries: Vec<_> = lines
+            .json()
+            .into_iter()
+            .filter(|line| line["target"] == "laravel::queue" && line["level"] == "WARN")
+            .map(|line| {
+                (
+                    line["fields"]["message"].clone(),
+                    line["fields"]["job"].clone(),
+                    line["fields"]["attempt"].clone(),
+                    line["fields"]["retry_in_ms"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            [(
+                json!("The job failed and will be retried: the codec is missing"),
+                json!("queue::queue_worker::Transcode"),
+                json!(1),
+                json!(0),
+            )]
+        );
+    }
+
     #[tokio::test]
     async fn job_failures_remove_terminal_escapes_from_the_error() {
         let (_directory, url) = sqlite("queue-escapes");
@@ -603,7 +720,7 @@ mod sqlite {
         let (_duration, error) = after.split_once('\n').expect(output);
         assert_eq!(
             before,
-            "Processing jobs from `database:default`. Press Ctrl+C to stop.\nintegration::queue_worker::Reject"
+            "Processing jobs from `database:default`. Press Ctrl+C to stop.\nqueue::queue_worker::Reject"
         );
         assert_eq!(error, "payload  rejected\n");
     }
@@ -677,6 +794,80 @@ mod sqlite {
             "{}",
             failures[1].error
         );
+    }
+
+    /// A failure whose retry would come back past `retry_for` fails now, so the failed job keeps
+    /// the attempt's error instead of one saying the window has passed.
+    #[tokio::test]
+    async fn a_job_that_would_retry_past_its_retry_for_fails_with_its_error() {
+        let (_directory, url) = sqlite("queue-retry-for-cause");
+        let app = application(url).await;
+        dispatch(&app, ChargeCard).await;
+
+        work(&app, "").await.assert_error_output_contains(" retrying  ");
+        app.travel(45.seconds());
+        work(&app, "").await.assert_error_output_contains(" failed  ");
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        let error = "`queue::queue_worker::ChargeCard` has run out of its `retry_for`, so it won't be retried: \
+                     the payment gateway is down";
+        assert_eq!(failures[0].error, error);
+        assert_eq!(reported(&app).await, [format!("{error} with step None")]);
+    }
+
+    #[tokio::test]
+    async fn jobs_over_a_rate_limit_are_released_until_the_limit_allows_them() {
+        let (_directory, url) = sqlite("queue-rate-limited");
+        let app = application(url).await;
+        app.scope(async || rate_limit::hit("newsletter", Limit::per_minute(1)).await)
+            .await
+            .unwrap();
+        dispatch(&app, SendNewsletter).await;
+
+        work(&app, "--queue=newsletters")
+            .await
+            .assert_error_output_contains(" released  ");
+        assert_eq!(rows(&app).await, [row("newsletters", 1, 60)]);
+        assert!(reported(&app).await.is_empty(), "a release isn't an error");
+
+        app.travel(1.minutes());
+        work(&app, "--queue=newsletters").await.assert_successful();
+        assert_eq!(records(&app).await, ["newsletter sent"]);
+        assert!(rows(&app).await.is_empty());
+        assert!(failed(&app).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn jobs_that_would_wait_past_their_retry_for_fail_over_the_rate_limit() {
+        let (_directory, url) = sqlite("queue-rate-limited-expiring");
+        let app = application(url).await;
+        app.scope(async || rate_limit::hit("newsletter", Limit::per_minute(1)).await)
+            .await
+            .unwrap();
+        dispatch(&app, SendNewsletterSoon).await;
+
+        work(&app, "--queue=newsletters")
+            .await
+            .assert_error_output_contains(" failed  ");
+        assert!(rows(&app).await.is_empty());
+        let failures = failed(&app).await;
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].error.contains("Too Many Attempts"), "{}", failures[0].error);
+    }
+
+    #[tokio::test]
+    async fn quiet_workers_print_no_job_lines_even_for_failures() {
+        use crate::queue_middleware::{Decision, Guarded};
+
+        let (_directory, url) = sqlite("queue-quiet");
+        let app = application(url).await;
+        for decision in [Decision::Run, Decision::Error, Decision::Fail] {
+            dispatch(&app, Guarded::new(decision)).await;
+        }
+
+        work(&app, "-q").await.assert_successful().assert_no_output();
+        assert_eq!(rows(&app).await, [row("default", 1, 10)], "the error still retries");
+        assert_eq!(failed(&app).await.len(), 1, "the failure is still kept");
     }
 
     #[tokio::test]
@@ -788,8 +979,9 @@ mod sqlite {
             &app,
             &format!(
                 "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) VALUES \
-                 ('default', 'not json', 0, 0, 0), \
-                 ('default', '{{\"version\":1,\"id\":\"{id}\",\"job\":\"removed.job\",\"data\":null,\"dispatched_at\":0}}', 0, 0, 0)"
+                 ('default', 'not json', 0, {epoch}, {epoch}), \
+                 ('default', '{{\"version\":1,\"id\":\"{id}\",\"job\":\"removed.job\",\"data\":null,\"dispatched_at\":0}}', 0, {epoch}, {epoch})",
+                epoch = sql_at(0)
             ),
         )
         .await;
@@ -835,10 +1027,18 @@ mod sqlite {
         ];
         statement(&app, "UPDATE jobs SET attempts = 2").await;
         work(&app, "").await.assert_successful();
-        statement(&app, &format!("UPDATE failed_jobs SET failed_at = {}", NOW - 7200)).await;
         statement(
             &app,
-            &format!("UPDATE failed_jobs SET failed_at = {NOW} WHERE job_id = '{}'", ids[2]),
+            &format!("UPDATE failed_jobs SET failed_at = {}", sql_at(NOW - 7200)),
+        )
+        .await;
+        statement(
+            &app,
+            &format!(
+                "UPDATE failed_jobs SET failed_at = {} WHERE job_id = '{}'",
+                sql_at(NOW),
+                ids[2]
+            ),
         )
         .await;
         assert_eq!(failed(&app).await.len(), 3);
@@ -906,6 +1106,10 @@ mod sqlite {
             .await
             .assert_successful()
             .assert_error_output_contains("Failed jobs aren't kept");
+        app.command("queue:forget 1")
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("failed jobs aren't kept; `config.queue.failed` is `FailedJobs::Discard`");
     }
 
     #[tokio::test]
@@ -944,7 +1148,7 @@ mod sqlite {
             .await
             .assert_successful()
             .assert_error_output_contains("Queue `database:high` paused.")
-            .assert_error_output_contains("The `memory` cache store only reaches this process.");
+            .assert_error_output_contains("Cache store `memory` only reaches this process.");
         work(&app, "--queue=high,low")
             .await
             .assert_successful()

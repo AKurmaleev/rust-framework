@@ -1,3 +1,4 @@
+use crate::console::ConsoleInternals as _;
 use std::path::Path;
 
 use comfy_table::Cell;
@@ -25,8 +26,13 @@ impl ServiceProvider for ConsoleServiceProvider {
         commands.add::<Help>();
         crate::schedule::commands::register(commands);
         crate::queue::commands::register(commands);
+        crate::workflow::commands::register(commands);
+        #[cfg(feature = "reverb")]
+        laravel_reverb::reverb::register(commands);
         #[cfg(feature = "database")]
-        crate::db::migrations::register_commands(commands);
+        crate::db::register_commands(commands);
+        #[cfg(feature = "database")]
+        crate::db::register_seed_command(commands);
     }
 }
 
@@ -42,7 +48,7 @@ struct Serve {
     port: Option<u16>,
 }
 
-#[crate::console::command]
+#[crate::console::command(long_running)]
 impl Serve {
     async fn handle(self, app: &Application, console: &mut Console) -> crate::Result<u8> {
         if console.is_captured() {
@@ -53,10 +59,12 @@ impl Serve {
         let host = self.host.unwrap_or_else(|| app.config().server.host.clone());
         let port = self.port.unwrap_or_else(|| app.config().server.port);
 
+        use crate::ErrorContext as _;
+
         app.clone()
             .serve_with_output((host.as_str(), port), console)
             .await
-            .map_err(|error| anyhow::Error::new(error).context(format!("failed to serve on `{host}:{port}`")))?;
+            .with_context(|| format!("failed to serve on `{host}:{port}`"))?;
 
         Ok(0)
     }
@@ -75,12 +83,49 @@ struct RouteList {
     /// Only include URIs containing this text.
     #[arg(long, value_name = "TEXT")]
     path: Option<String>,
+    /// Only include routes that answer this method.
+    #[arg(long, value_name = "METHOD")]
+    method: Option<String>,
+    /// Show each route's middleware under its handler, as `-v` does.
+    #[arg(long)]
+    middleware: bool,
 }
 
 #[crate::console::command]
 impl RouteList {
     async fn handle(self, app: &Application, console: &mut Console) -> crate::Result<()> {
-        route_list(app, &self, console)
+        let routes: Vec<&RouteInfo> = app
+            .routes()
+            .iter()
+            .filter(|route| {
+                self.handler
+                    .as_ref()
+                    .is_none_or(|handler| route.handler.contains(handler.as_str()))
+            })
+            .filter(|route| self.path.as_ref().is_none_or(|path| route.uri.contains(path.as_str())))
+            .filter(|route| {
+                self.method.as_ref().is_none_or(|method| {
+                    route.methods.iter().any(|candidate| {
+                        candidate.eq_ignore_ascii_case("ANY") || candidate.eq_ignore_ascii_case(method)
+                    })
+                })
+            })
+            .collect();
+
+        if self.json {
+            console.line(serde_json::to_string(&routes)?);
+            return Ok(());
+        }
+
+        if routes.is_empty() {
+            console.info("No routes found.");
+            return Ok(());
+        }
+
+        let (headers, rows) = route_rows(&routes, self.middleware || console.is_verbose(), console);
+        console.listing(headers, rows);
+
+        Ok(())
     }
 }
 
@@ -105,9 +150,10 @@ impl KeyGenerate {
             return Ok(0);
         }
 
+        use crate::ErrorContext as _;
+
         let path = Path::new(".env");
-        let contents = read_env_file(path, Path::new(".env.example"))
-            .map_err(|error| anyhow::Error::new(error).context("failed to read `.env`"))?;
+        let contents = read_env_file(path, Path::new(".env.example")).context("failed to read `.env`")?;
         let contents = match with_key(&contents, &key, self.force) {
             Ok(contents) => contents,
             Err(error) => {
@@ -116,7 +162,7 @@ impl KeyGenerate {
             }
         };
 
-        std::fs::write(path, contents).map_err(|error| anyhow::Error::new(error).context("failed to write `.env`"))?;
+        std::fs::write(path, contents).context("failed to write `.env`")?;
         console.success("Application key set.");
 
         Ok(0)
@@ -189,7 +235,7 @@ fn with_key(contents: &str, key: &str, force: bool) -> Result<String, String> {
 
     if dotenv::value(&vars, "APP_KEY").is_some_and(|current| !current.is_empty()) && !force {
         return Err(
-            "an application key is already set; use `--force` to replace it, which makes existing encrypted data unreadable"
+            "an application key is already set; pass `--force` to replace it, which signs out every visitor and makes existing encrypted data unreadable unless the old key is in `APP_PREVIOUS_KEYS`"
                 .to_owned(),
         );
     }
@@ -219,31 +265,7 @@ fn with_key(contents: &str, key: &str, force: bool) -> Result<String, String> {
     }
 }
 
-fn route_list(application: &Application, options: &RouteList, console: &mut Console) -> crate::Result<()> {
-    let handler = &options.handler;
-    let path = &options.path;
-
-    let routes: Vec<&RouteInfo> = application
-        .routes()
-        .iter()
-        .filter(|route| {
-            handler
-                .as_ref()
-                .is_none_or(|handler| route.handler.contains(handler.as_str()))
-        })
-        .filter(|route| path.as_ref().is_none_or(|path| route.uri.contains(path.as_str())))
-        .collect();
-
-    if options.json {
-        console.line(serde_json::to_string(&routes)?);
-        return Ok(());
-    }
-
-    if routes.is_empty() {
-        console.info("No routes found.");
-        return Ok(());
-    }
-
+fn route_rows(routes: &[&RouteInfo], with_middleware: bool, console: &Console) -> (Vec<&'static str>, Vec<Vec<Cell>>) {
     let domains = routes.iter().any(|route| route.domain.is_some());
     let full_paths = console.verbosity() >= Verbosity::VeryVerbose;
     let handlers: Vec<_> = routes.iter().map(|route| route.handler.as_str()).collect();
@@ -262,7 +284,7 @@ fn route_list(application: &Application, options: &RouteList, console: &mut Cons
             } else {
                 handler_label(&route.handler, &handlers)
             };
-            if console.is_verbose() {
+            if with_middleware {
                 for middleware in &route.middleware {
                     handler.push_str("\n⇂ ");
                     handler.push_str(if full_paths {
@@ -285,10 +307,9 @@ fn route_list(application: &Application, options: &RouteList, console: &mut Cons
             row.extend([Cell::new(&route.uri), Cell::new(handler)]);
             row
         })
-        .collect::<Vec<_>>();
-    console.listing(headers, rows);
+        .collect();
 
-    Ok(())
+    (headers, rows)
 }
 
 fn handler_label(handler: &str, handlers: &[&str]) -> String {
@@ -381,26 +402,26 @@ mod tests {
     }
 
     #[test]
-    fn an_env_file_that_cant_be_read_is_an_error() {
-        let directory = directory("unreadable");
-        std::fs::write(directory.join(".env"), b"DB_PASSWORD=secret\n# caf\xe9\n").unwrap();
-        std::fs::write(directory.join(".env.example"), "APP_KEY=\n").unwrap();
+    fn env_and_example_files_that_cant_be_read_are_errors() {
+        for (name, env, example) in [
+            (
+                "unreadable",
+                Some(&b"DB_PASSWORD=secret\n# caf\xe9\n"[..]),
+                &b"APP_KEY=\n"[..],
+            ),
+            ("unreadable-example", None, &b"APP_KEY=\n# caf\xe9\n"[..]),
+        ] {
+            let directory = directory(name);
+            if let Some(env) = env {
+                std::fs::write(directory.join(".env"), env).unwrap();
+            }
+            std::fs::write(directory.join(".env.example"), example).unwrap();
 
-        let result = read_env_file(&directory.join(".env"), &directory.join(".env.example"));
+            let result = read_env_file(&directory.join(".env"), &directory.join(".env.example"));
 
-        assert!(result.is_err());
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn an_example_file_that_cant_be_read_is_an_error() {
-        let directory = directory("unreadable-example");
-        std::fs::write(directory.join(".env.example"), b"APP_KEY=\n# caf\xe9\n").unwrap();
-
-        let result = read_env_file(&directory.join(".env"), &directory.join(".env.example"));
-
-        assert!(result.is_err());
-        let _ = std::fs::remove_dir_all(directory);
+            assert!(result.is_err(), "{name}");
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     #[test]

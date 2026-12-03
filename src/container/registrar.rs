@@ -1,6 +1,7 @@
-//! Registering services: the bindings that providers and the application declare, and discovery.
+//! Service registration: the bindings that providers and the application declare, and the
+//! discovery of a crate's services.
 
-use std::any::{TypeId, type_name};
+use crate::schedule::ScheduleInternals as _;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -8,14 +9,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
-use futures_util::future::BoxFuture;
 
-use super::{Container, Lazy};
+use super::binding::Lifetime;
+use super::{Bindings, Container};
 use crate::config::Config;
 use crate::console::Commands;
 use crate::error::Result;
+use crate::errors::Errors;
 use crate::event::Dispatcher;
-use crate::exceptions::Exceptions;
 use crate::foundation::LogLayers;
 use crate::head::HeadConfig;
 use crate::http::MiddlewareConfig;
@@ -23,30 +24,8 @@ use crate::routing::Routing;
 use crate::schedule::Schedule;
 use crate::session::Drivers;
 use crate::task::Ticks;
-use crate::type_map::Erased;
-use crate::view::ViewConfig;
-
-pub(super) type Factory = Arc<dyn Fn(Container) -> BoxFuture<'static, Result<Erased>> + Send + Sync>;
-
-pub(super) enum Kind {
-    Instance(Erased),
-    Singleton(Factory, Lazy<Erased>),
-    Transient(Factory),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Lifetime {
-    Singleton,
-    Transient,
-}
-
-pub(crate) struct Binding {
-    pub(super) type_id: TypeId,
-    pub(super) name: &'static str,
-    /// The provider that registered it, or `None` for the application.
-    pub(super) provider: Option<&'static str>,
-    pub(super) kind: Kind,
-}
+use crate::type_map::TypeMap;
+use crate::view::{ViewConfig, ViewConfigInternals as _};
 
 /// Registers services and subsystem definitions, such as routes, commands, and drivers.
 ///
@@ -54,7 +33,8 @@ pub(crate) struct Binding {
 /// [`ServiceProvider::register`](crate::foundation::ServiceProvider::register), and so does
 /// a callback given to [`with_services`](crate::foundation::ApplicationBuilder::with_services).
 /// Registering a type again replaces its earlier registration. The configuration is final by
-/// then, so you can decide which services to register, or which implementation to build:
+/// the time the registrar runs, so you can decide which services to register, or which
+/// implementation to build:
 ///
 /// ```
 /// use std::sync::Arc;
@@ -64,8 +44,8 @@ pub(crate) struct Binding {
 /// # pub struct Orders;
 /// # impl Orders { fn new(database: Arc<Database>) -> Self { Orders } }
 /// # pub struct Telescope;
-/// pub struct DatabaseConfig { url: String }
-/// pub struct TelescopeConfig { enabled: bool }
+/// # pub struct DatabaseConfig { url: String }
+/// # pub struct TelescopeConfig { enabled: bool }
 ///
 /// fn register(app: &mut Registrar) {
 ///     if app.config().section::<TelescopeConfig>().enabled {
@@ -78,25 +58,28 @@ pub(crate) struct Binding {
 ///
 ///     app.singleton(|app| async move {
 ///         let database = app.resolve::<Database>().await?;
+///
 ///         Ok(Orders::new(database))
 ///     });
 /// }
 /// ```
 pub struct Registrar {
-    config: Arc<Config>,
-    pub(crate) bindings: Vec<Binding>,
-    provider: Option<&'static str>,
+    pub(crate) services: Bindings,
     pub(crate) events: Dispatcher,
     pub(crate) sessions: Drivers,
     pub(crate) features: crate::feature::Drivers,
     pub(crate) cache: crate::cache::Drivers,
     pub(crate) mail: crate::mail::Drivers,
     pub(crate) queue: crate::queue::Drivers,
+    pub(crate) workflow: crate::workflow::Drivers,
+    pub(crate) social: crate::auth::social::Drivers,
+    #[cfg(feature = "search")]
+    pub(crate) search: crate::search::Drivers,
     pub(crate) routing: Routing,
     pub(crate) middleware: MiddlewareConfig,
     pub(crate) views: ViewConfig,
     pub(crate) logging: LogLayers,
-    pub(crate) exceptions: Exceptions,
+    pub(crate) errors: Errors,
     pub(crate) head: HeadConfig,
     pub(crate) auth: crate::auth::AuthConfig,
     pub(crate) commands: Commands,
@@ -104,31 +87,33 @@ pub struct Registrar {
     pub(crate) ticks: Ticks,
     #[cfg(feature = "database")]
     pub(crate) migrations: crate::db::Migrations,
+    #[cfg(feature = "database")]
+    pub(crate) seeders: crate::db::seeders::Seeders,
+    /// Runtime application parts registered by framework providers, inserted into `App::parts` during assembly.
+    pub(crate) parts: TypeMap,
     /// The crates whose services have been discovered.
     discovered_crates: HashSet<String>,
-    /// While a crate is discovered, which of its registrations bound each key, to catch two binding the same one.
-    discovering: Option<HashMap<TypeId, &'static str>>,
-    /// Keys bound by two discovered registrations in the same crate, as startup errors.
-    pub(crate) conflicts: Vec<String>,
 }
 
 impl Registrar {
     pub(crate) fn new(config: Arc<Config>) -> Self {
         Self {
             views: ViewConfig::new(&config),
-            config,
-            bindings: Vec::new(),
-            provider: None,
+            services: Bindings::new(config),
             events: Dispatcher::default(),
             sessions: Drivers::default(),
             features: crate::feature::Drivers::default(),
             cache: crate::cache::Drivers::default(),
             mail: crate::mail::Drivers::default(),
             queue: crate::queue::Drivers::default(),
+            workflow: crate::workflow::Drivers::default(),
+            social: crate::auth::social::Drivers::default(),
+            #[cfg(feature = "search")]
+            search: crate::search::Drivers::default(),
             routing: Routing::default(),
             middleware: MiddlewareConfig::default(),
             logging: LogLayers::default(),
-            exceptions: Exceptions::default(),
+            errors: Errors::default(),
             head: HeadConfig::default(),
             auth: crate::auth::AuthConfig::default(),
             commands: Commands::default(),
@@ -136,29 +121,31 @@ impl Registrar {
             ticks: Ticks::default(),
             #[cfg(feature = "database")]
             migrations: crate::db::Migrations::default(),
+            #[cfg(feature = "database")]
+            seeders: crate::db::seeders::Seeders::default(),
+            parts: TypeMap::default(),
             discovered_crates: HashSet::new(),
-            discovering: None,
-            conflicts: Vec::new(),
         }
     }
 
+    /// Register a runtime part to be stored in `App::parts` when the application is assembled.
+    pub(crate) fn part<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self {
+        self.parts.insert(value);
+        self
+    }
+
     pub(crate) const fn provider(&mut self, provider: Option<&'static str>) {
-        self.provider = provider;
+        self.services.provider = provider;
     }
 
     pub(crate) fn is_bound<T: ?Sized + 'static>(&self) -> bool {
-        self.bindings.iter().any(|binding| binding.type_id == TypeId::of::<T>())
-    }
-
-    pub(crate) fn register_events(&mut self) {
-        let events = std::mem::take(&mut self.events);
-        self.instance(events);
+        self.services.is_bound::<T>()
     }
 
     /// Returns the application's final configuration, after every config file has run.
     #[must_use]
     pub fn config(&self) -> &Config {
-        &self.config
+        self.services.config()
     }
 
     /// Returns the event dispatcher, to register listeners. These listeners register before the
@@ -184,7 +171,9 @@ impl Registrar {
     ///
     /// ```
     /// use laravel::{cache::MemoryStore, container::Registrar, foundation::ServiceProvider};
+    ///
     /// struct Package;
+    ///
     /// impl ServiceProvider for Package {
     ///     fn register(&self, app: &mut Registrar) {
     ///         app.cache().extend("package", |_app, _definition| async { Ok(MemoryStore::default()) });
@@ -193,6 +182,79 @@ impl Registrar {
     /// ```
     pub const fn cache(&mut self) -> &mut crate::cache::Drivers {
         &mut self.cache
+    }
+
+    /// Returns the search engine drivers, to register a named engine. `SEARCH_ENGINE` set to the
+    /// driver's name chooses it, and its factory creates the engine on the first search or sync.
+    ///
+    /// ```
+    /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    /// # use laravel::search::{Document, Engine, Hits, Index, Search};
+    /// # struct Algolia;
+    /// # impl Engine for Algolia {
+    /// #   async fn upsert(&self, _: &Index, _: &[Document]) -> laravel::Result<()> { Ok(()) }
+    /// #   async fn delete(&self, _: &Index, _: &[serde_json::Value]) -> laravel::Result<()> { Ok(()) }
+    /// #   async fn search(&self, _: &Index, _: &Search) -> laravel::Result<Hits> { Ok(Hits::new(Vec::new(), 0)) }
+    /// #   async fn flush(&self, _: &Index) -> laravel::Result<()> { Ok(()) }
+    /// #   async fn sync_index(&self, _: &Index) -> laravel::Result<()> { Ok(()) }
+    /// #   async fn delete_index(&self, _: &str) -> laravel::Result<bool> { Ok(false) }
+    /// # }
+    ///
+    /// struct Package;
+    ///
+    /// impl ServiceProvider for Package {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.search().extend("algolia", |_app, _definition| async { Ok(Algolia) });
+    ///     }
+    /// }
+    /// ```
+    #[cfg(feature = "search")]
+    pub const fn search(&mut self) -> &mut crate::search::Drivers {
+        &mut self.search
+    }
+
+    /// Returns the workflow store drivers, to register a named store that keeps workflow runs. The
+    /// driver's factory creates the store when a run first needs it.
+    ///
+    /// ```
+    /// use laravel::container::Registrar;
+    /// use laravel::foundation::ServiceProvider;
+    /// # use std::time::Duration;
+    /// # use laravel::time::Timestamp;
+    /// # use laravel::workflow::RunId;
+    /// # use laravel::workflow::store::{Claim, Created, Delivery, Entry, Filter, Lease, NewRun, Outcome, RunRecord, Store, Waited};
+    /// # #[derive(Default)]
+    /// # struct DynamoStore;
+    /// # impl Store for DynamoStore {
+    /// #     async fn create(&self, _: NewRun) -> laravel::Result<Created> { Ok(Created::Saved) }
+    /// #     async fn claim(&self, _: RunId, _: Duration) -> laravel::Result<Claim> { Ok(Claim::Ended) }
+    /// #     async fn record(&self, _: RunId, _: &Lease, _: Entry) -> laravel::Result<bool> { Ok(true) }
+    /// #     async fn wait(&self, _: RunId, _: &Lease, _: &str, _: u32) -> laravel::Result<Waited> { Ok(Waited::Waiting) }
+    /// #     async fn stop_waiting(&self, _: RunId, _: &Lease, _: &str) -> laravel::Result<bool> { Ok(true) }
+    /// #     async fn resume(&self, _: &str, _: String) -> laravel::Result<Delivery> { Ok(Delivery::NotFound) }
+    /// #     async fn waiting(&self, _: &str) -> laravel::Result<Option<RunId>> { Ok(None) }
+    /// #     async fn set_attributes(&self, _: RunId, _: &Lease, _: std::collections::BTreeMap<String, String>) -> laravel::Result<bool> { Ok(true) }
+    /// #     async fn renew(&self, _: RunId, _: &Lease, _: Duration) -> laravel::Result<bool> { Ok(true) }
+    /// #     async fn release(&self, _: RunId, _: &Lease, _: Outcome, _: Timestamp) -> laravel::Result<bool> { Ok(true) }
+    /// #     async fn find(&self, _: RunId) -> laravel::Result<Option<RunRecord>> { Ok(None) }
+    /// #     async fn entries(&self, _: RunId) -> laravel::Result<Vec<Entry>> { Ok(Vec::new()) }
+    /// #     async fn list(&self, _: Filter) -> laravel::Result<Vec<RunRecord>> { Ok(Vec::new()) }
+    /// #     async fn cancel(&self, _: RunId, _: Option<String>, _: Timestamp) -> laravel::Result<bool> { Ok(false) }
+    /// #     async fn retry(&self, _: RunId, _: Timestamp) -> laravel::Result<bool> { Ok(false) }
+    /// #     async fn overdue(&self, _: Timestamp) -> laravel::Result<Vec<RunRecord>> { Ok(Vec::new()) }
+    /// #     async fn prune(&self, _: Timestamp) -> laravel::Result<u64> { Ok(0) }
+    /// # }
+    ///
+    /// struct DynamoWorkflows;
+    ///
+    /// impl ServiceProvider for DynamoWorkflows {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.workflow().extend("dynamodb", |_app, _definition| async { Ok(DynamoStore::default()) });
+    ///     }
+    /// }
+    /// ```
+    pub const fn workflow(&mut self) -> &mut crate::workflow::Drivers {
+        &mut self.workflow
     }
 
     /// Returns the mail drivers, to register a named transport. The driver's factory creates the
@@ -221,6 +283,38 @@ impl Registrar {
     /// ```
     pub const fn mail(&mut self) -> &mut crate::mail::Drivers {
         &mut self.mail
+    }
+
+    /// Returns the social login providers, to register a provider under a name, such as `gitlab`.
+    /// Each provider's factory runs once, while the application starts. See
+    /// [`Driver`](crate::auth::social::Driver) for writing a provider.
+    ///
+    /// ```
+    /// use laravel::auth::social::{self, Driver, Profile, Tokens};
+    /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    ///
+    /// struct GitLab;
+    ///
+    /// impl Driver for GitLab {
+    ///     fn authorize_url(&self) -> String { "https://gitlab.com/oauth/authorize".into() }
+    ///     fn token_url(&self) -> String { "https://gitlab.com/oauth/token".into() }
+    ///     fn scopes(&self) -> &[&str] { &["openid", "profile", "email"] }
+    ///
+    ///     async fn user(&self, tokens: &Tokens<'_>) -> Result<Profile, social::Error> {
+    ///         tokens.user_info("https://gitlab.com/oauth/userinfo").await
+    ///     }
+    /// }
+    ///
+    /// struct GitLabProvider;
+    ///
+    /// impl ServiceProvider for GitLabProvider {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.social().extend("gitlab", |_config| GitLab);
+    ///     }
+    /// }
+    /// ```
+    pub const fn social(&mut self) -> &mut crate::auth::social::Drivers {
+        &mut self.social
     }
 
     /// Returns the queue drivers, to register a named driver. The driver's factory creates the
@@ -254,10 +348,10 @@ impl Registrar {
         &mut self.logging
     }
 
-    /// Returns the exception configuration, to register how errors are reported and rendered.
-    /// These register before the application's exception callbacks.
-    pub const fn exceptions(&mut self) -> &mut Exceptions {
-        &mut self.exceptions
+    /// Returns the error configuration, to register how errors are reported and rendered.
+    /// These register before the application's error callbacks.
+    pub const fn errors(&mut self) -> &mut Errors {
+        &mut self.errors
     }
 
     /// Returns the head configuration, to set head defaults and error page metadata. The
@@ -270,17 +364,22 @@ impl Registrar {
     /// application's command callbacks.
     ///
     /// ```
-    /// use laravel::{container::Registrar, foundation::ServiceProvider, console::clap};
+    /// use laravel::{console::clap, container::Registrar, foundation::ServiceProvider};
+    ///
     /// #[derive(clap::Parser)]
     /// #[command(name = "package:run")]
     /// struct Run;
+    ///
     /// #[laravel::console::command]
-    /// impl Run { async fn handle(self) {} }
+    /// impl Run {
+    ///     async fn handle(self) {}
+    /// }
+    ///
     /// struct Package;
+    ///
     /// impl ServiceProvider for Package {
     ///     fn register(&self, app: &mut Registrar) {
     ///         app.commands().add::<Run>();
-    ///         app.routing().web(|route| { route.get("/package", || async { "hello" }); });
     ///     }
     /// }
     /// ```
@@ -293,7 +392,9 @@ impl Registrar {
     ///
     /// ```
     /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    ///
     /// struct Package;
+    ///
     /// impl ServiceProvider for Package {
     ///     fn register(&self, app: &mut Registrar) {
     ///         app.schedule().call(|| async {}).name("package:prune").daily();
@@ -304,13 +405,15 @@ impl Registrar {
         &mut self.schedule
     }
 
-    /// Returns the ticks, to add work that repeats while the application serves. These come before
+    /// Returns the ticks, to add work that repeats in the server and queue workers. These come before
     /// the application's ticks.
     ///
     /// ```
     /// use laravel::time::ToSpan;
     /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    ///
     /// struct Package;
+    ///
     /// impl ServiceProvider for Package {
     ///     fn register(&self, app: &mut Registrar) {
     ///         app.ticks().every(30.seconds(), || async {}).name("package:refresh");
@@ -321,8 +424,8 @@ impl Registrar {
         &mut self.ticks
     }
 
-    /// Returns the migrations, to register a package's migrations. They run with the application's,
-    /// in name order. Build them with [`migrations!`](crate::db::migrations!), which embeds them in
+    /// Returns the migrations, to register a package's migrations. They run with the application's
+    /// migrations, in name order. Build them with [`migrations!`](crate::db::migrations!), which embeds them in
     /// the binary:
     ///
     /// ```ignore
@@ -357,19 +460,33 @@ impl Registrar {
     /// ```
     /// use std::sync::Arc;
     /// use laravel::{Application, config::Env};
-    /// trait Greeting: Send + Sync { fn text(&self) -> &str; }
+    ///
+    /// trait Greeting: Send + Sync {
+    ///     fn text(&self) -> &str;
+    /// }
+    ///
     /// struct Hello;
-    /// impl Greeting for Hello { fn text(&self) -> &str { "Hello" } }
-    /// let app = Application::configure().replace_env(Env::default())
+    ///
+    /// impl Greeting for Hello {
+    ///     fn text(&self) -> &str {
+    ///         "Hello"
+    ///     }
+    /// }
+    ///
+    /// let app = Application::configure()
+    ///     .replace_env(Env::default())
     ///     .with_services(|app| {
     ///         app.instance_as(Arc::new(Hello) as Arc<dyn Greeting>);
-    ///     }).create();
+    ///     })
+    ///     .create();
+    ///
     /// laravel::testing::__run(async {
     ///     assert_eq!(app.resolve::<dyn Greeting>().await.text(), "Hello");
     /// });
     /// ```
     pub fn instance_as<T: ?Sized + Send + Sync + 'static>(&mut self, service: Arc<T>) -> &mut Self {
-        self.register::<T>(Kind::Instance(Arc::new(service)))
+        self.services.instance_as(service);
+        self
     }
 
     /// Registers a transient service, which an async factory builds anew on every resolution.
@@ -382,14 +499,20 @@ impl Registrar {
     /// ```
     /// use std::sync::Arc;
     /// use laravel::{Application, config::Env};
+    ///
     /// struct Report;
-    /// let app = Application::configure().replace_env(Env::default())
+    ///
+    /// let app = Application::configure()
+    ///     .replace_env(Env::default())
     ///     .with_services(|services| {
     ///         services.bind(|_| async { Ok(Report) });
-    ///     }).create();
+    ///     })
+    ///     .create();
+    ///
     /// laravel::testing::__run(async {
     ///     let first: Arc<Report> = app.resolve::<Report>().await.into();
     ///     let second: Arc<Report> = app.resolve::<Report>().await.into();
+    ///
     ///     assert!(!Arc::ptr_eq(&first, &second));
     /// });
     /// ```
@@ -411,9 +534,13 @@ impl Registrar {
     /// ```
     /// use std::sync::Arc;
     /// use laravel::container::Registrar;
+    ///
     /// trait Reports: Send + Sync {}
+    ///
     /// struct Report;
+    ///
     /// impl Reports for Report {}
+    ///
     /// fn register(app: &mut Registrar) {
     ///     app.bind_as(|_| async { Ok(Arc::new(Report) as Arc<dyn Reports>) });
     /// }
@@ -430,11 +557,11 @@ impl Registrar {
     /// Registers a singleton, which an async factory builds the first time it's resolved, then
     /// shares.
     ///
-    /// The factory resolves the services it depends on from the [`Container`] it receives,
-    /// whatever order they were registered in. It runs in a context of its own, not in the
-    /// request that first resolves the service. When the factory fails, the next resolution runs
-    /// it again. A later registration of the same type, such as the application's own, replaces
-    /// a package's service.
+    /// The factory resolves the services it depends on from the [`Container`] it receives, in
+    /// whatever order they were registered. It runs in a context of its own, not in the request
+    /// that first resolves the service. If the factory fails, the next resolution runs it again. A
+    /// later registration of the same type, such as the application's own, replaces a package's
+    /// service.
     ///
     /// ```
     /// use laravel::container::Registrar;
@@ -467,25 +594,35 @@ impl Registrar {
     ///
     /// ```
     /// use std::sync::Arc;
+    /// use laravel::testing::MakesHttpRequests;
     /// use laravel::{Application, config::Env, container::Inject};
-    /// trait Greeting: Send + Sync { fn text(&self) -> &str; }
+    ///
+    /// trait Greeting: Send + Sync {
+    ///     fn text(&self) -> &str;
+    /// }
+    ///
     /// struct Hello;
-    /// impl Greeting for Hello { fn text(&self) -> &str { "Hello" } }
-    /// let app = Application::configure().replace_env(Env::default())
+    ///
+    /// impl Greeting for Hello {
+    ///     fn text(&self) -> &str {
+    ///         "Hello"
+    ///     }
+    /// }
+    ///
+    /// let app = Application::configure()
+    ///     .replace_env(Env::default())
     ///     .with_services(|app| {
     ///         app.singleton(|_| async { Ok(Hello) });
-    ///         app.singleton_as(|app| async move {
-    ///             Ok(app.resolve::<Hello>().await? as Arc<dyn Greeting>)
-    ///         });
-    ///     }).with_routing(|routing, _| {
+    ///         app.singleton_as(|app| async move { Ok(app.resolve::<Hello>().await? as Arc<dyn Greeting>) });
+    ///     })
+    ///     .with_routing(|routing, _| {
     ///         routing.routes(|route| {
-    ///             route.get("/", |greeting: Inject<dyn Greeting>| async move {
-    ///                 greeting.text().to_owned()
-    ///             });
+    ///             route.get("/", |greeting: Inject<dyn Greeting>| async move { greeting.text().to_owned() });
     ///         });
-    ///     }).create();
+    ///     })
+    ///     .create();
+    ///
     /// laravel::testing::__run(async {
-    ///     use laravel::testing::MakesHttpRequests;
     ///     app.get("/").await.assert_see("Hello");
     /// });
     /// ```
@@ -504,32 +641,31 @@ impl Registrar {
         F: Fn(Container) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Arc<T>>> + Send + 'static,
     {
-        let factory: Factory = Arc::new(move |container| {
-            let built = factory(container);
-            Box::pin(async move { Ok(Arc::new(built.await?) as Erased) })
-        });
-
-        self.register::<T>(match lifetime {
-            Lifetime::Singleton => Kind::Singleton(factory, Lazy::default()),
-            Lifetime::Transient => Kind::Transient(factory),
-        })
+        self.services.factory(factory, lifetime);
+        self
     }
 
-    /// Discovers and registers a crate's [`#[singleton]`](macro@super::singleton) functions and [`#[derive(Service)]`](derive@super::Service)
-    /// types, its [`#[listener]`](crate::event::listener) functions, its
-    /// [command functions](macro@crate::console::command), and its
+    /// Discovers and registers a crate's [`#[singleton]`](macro@super::singleton) and
+    /// [`#[bind]`](macro@super::bind) services, [`#[listener]`](crate::event::listener) functions,
+    /// [command functions](macro@crate::console::command), and
     /// [`#[schedule::tasks]`](macro@crate::schedule::tasks) functions.
     ///
+    /// It leaves out the crate's [`#[seeder]`](macro@crate::db::seeder) functions. Only the
+    /// application discovers seeders, with
+    /// [`with_seeders`](crate::foundation::ApplicationBuilder::with_seeders).
+    ///
     /// Applications discover the `app` crate automatically. They register its services after
-    /// providers register theirs and before `with_services` callbacks, and its listeners as
-    /// [`Dispatcher::discover`] describes. To opt in, pass `env!("CARGO_CRATE_NAME")` from a
-    /// package's provider, or from an application with a custom library name. Discovering a crate
-    /// again does nothing. If two of a crate's services register under the same type, the
-    /// application doesn't start, and the startup error names both.
+    /// providers register theirs and before `with_services` callbacks, and register its listeners
+    /// as [`Dispatcher::discover`] describes. To opt in another crate, pass
+    /// `env!("CARGO_CRATE_NAME")` from a package's provider, or from an application with a custom
+    /// library name. Discovering a crate again does nothing. If two of a crate's services register
+    /// under the same type, the application doesn't start, and the startup error names both.
     ///
     /// ```
     /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    ///
     /// struct BillingServiceProvider;
+    ///
     /// impl ServiceProvider for BillingServiceProvider {
     ///     fn register(&self, app: &mut Registrar) {
     ///         app.discover(env!("CARGO_CRATE_NAME"));
@@ -540,12 +676,12 @@ impl Registrar {
         self.discover_services(crate_name);
         self.events.discover(crate_name);
         self.commands.discover(crate_name);
-        self.schedule.discover(crate_name, &self.config);
+        self.schedule.discover(crate_name, self.services.config());
 
         self
     }
 
-    pub(crate) fn discover_services(&mut self, crate_name: &str) {
+    fn discover_services(&mut self, crate_name: &str) {
         if !self.discovered_crates.insert(crate_name.to_owned()) {
             return;
         }
@@ -556,14 +692,14 @@ impl Registrar {
             .collect();
         services.sort_unstable_by_key(|service| (service.name)());
 
-        let provider = self.provider;
-        self.discovering = Some(HashMap::new());
+        let provider = self.services.provider;
+        self.services.discovering = Some(HashMap::new());
         for service in services {
-            self.provider = Some((service.name)());
+            self.services.provider = Some((service.name)());
             (service.register)(self);
         }
-        self.discovering = None;
-        self.provider = provider;
+        self.services.discovering = None;
+        self.services.provider = provider;
     }
 
     /// Register a discovered service's factory, returning a handle to add its contracts.
@@ -587,44 +723,12 @@ impl Registrar {
             service: PhantomData,
         }
     }
-
-    fn register<T: ?Sized + 'static>(&mut self, kind: Kind) -> &mut Self {
-        let binding = Binding {
-            type_id: TypeId::of::<T>(),
-            name: type_name::<T>(),
-            provider: self.provider,
-            kind,
-        };
-
-        if let (Some(discovering), Some(registered_by)) = (&mut self.discovering, self.provider)
-            && let Some(previous) = discovering.insert(binding.type_id, registered_by)
-        {
-            self.conflicts.push(format!(
-                "`{}` is registered by both `{previous}` and `{registered_by}`",
-                binding.name
-            ));
-        }
-
-        match self
-            .bindings
-            .iter_mut()
-            .find(|existing| existing.type_id == binding.type_id)
-        {
-            Some(existing) => *existing = binding,
-            None => self.bindings.push(binding),
-        }
-
-        self
-    }
 }
 
 impl fmt::Debug for Registrar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registrar")
-            .field(
-                "services",
-                &self.bindings.iter().map(|binding| binding.name).collect::<Vec<_>>(),
-            )
+            .field("services", &self.services)
             .finish_non_exhaustive()
     }
 }

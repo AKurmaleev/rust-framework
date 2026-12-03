@@ -10,6 +10,9 @@ pub(crate) struct FeatureServiceProvider;
 impl ServiceProvider for FeatureServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.commands().add::<Purge>();
+        app.part(crate::feature::Fakes::default());
+        #[cfg(feature = "minijinja")]
+        crate::feature::add_template_function(app.views());
     }
 
     async fn boot(&self, app: &Container) -> Result<()> {
@@ -20,7 +23,7 @@ impl ServiceProvider for FeatureServiceProvider {
                 .into_iter()
                 .map(|feature| (feature.name, (feature.type_name)())),
         )
-        .map_err(anyhow::Error::msg)?;
+        .map_err(crate::Error::msg)?;
         app.resolve::<Store>().await?;
 
         Ok(())
@@ -31,7 +34,8 @@ impl ServiceProvider for FeatureServiceProvider {
 #[derive(clap::Parser)]
 #[command(name = "feature:purge")]
 struct Purge {
-    /// The stored names of the features to purge. Without any, every stored feature is purged.
+    /// The stored names of the features to purge. Without names, the command purges every stored
+    /// feature.
     #[arg(value_name = "FEATURES")]
     features: Vec<String>,
     /// Keep this feature. Repeat it to keep several.
@@ -78,6 +82,9 @@ impl Purge {
         store
             .purge(&features.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
+        if crate::config().features.store == crate::config::features::Store::Memory {
+            console.warn("Feature store `memory` only reaches this process, so other processes keep their values.");
+        }
         match features.as_slice() {
             [feature] => console.success(format!("Feature `{feature}` purged.")),
             _ => console.success(format!("{} features purged.", features.len())),

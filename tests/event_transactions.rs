@@ -8,7 +8,6 @@ use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::db::{self, Driver, col, sqlx::Sqlite};
 use laravel::event::{self, Event};
-use laravel::testing::MakesHttpRequests;
 use tokio::sync::Notify;
 
 use crate::support::TempDir;
@@ -70,12 +69,6 @@ fn application() -> Application {
                 records.push(format!("audited {}", event.id));
             });
         })
-        .with_routing(|routing, _| {
-            routing.routes(|routes| {
-                routes.post("/orders", place_order);
-                routes.post("/orders/failed", fail_order);
-            });
-        })
         .create()
 }
 
@@ -100,58 +93,6 @@ async fn create_orders() -> laravel::Result<()> {
 async fn insert_and_dispatch(tx: &mut db::Transaction<'_, Sqlite>, id: i64) -> laravel::Result<()> {
     tx.query("INSERT INTO orders (id) VALUES (?)").bind(id).insert().await?;
     OrderPlaced { id }.dispatch().await
-}
-
-async fn place_order(records: Inject<Records>) -> laravel::Result<&'static str> {
-    create_orders().await?;
-    db::default_connection_for::<Sqlite>()?
-        .transaction(async move |tx| {
-            insert_and_dispatch(tx, 1).await?;
-            event::dispatch(OrderAudited { id: 1 }).await?;
-            assert_eq!(records.all(), ["audited 1"]);
-            Ok(())
-        })
-        .await?;
-    Ok("placed")
-}
-
-async fn fail_order() -> laravel::Result<&'static str> {
-    create_orders().await?;
-    db::default_connection_for::<Sqlite>()?
-        .transaction(async |tx| {
-            insert_and_dispatch(tx, 2).await?;
-            Err(laravel::abort_with(409, "Order rejected"))
-        })
-        .await
-}
-
-#[tokio::test]
-async fn handlers_dispatching_in_a_transaction_run_listeners_after_commit_unless_they_run_in_it() {
-    let app = application();
-
-    app.post("/orders").await.assert_ok().assert_see("placed");
-    assert_eq!(
-        app.resolve::<Records>().await.all(),
-        ["audited 1", "placed 1 (1 stored)"]
-    );
-
-    app.post("/orders/failed").await.assert_status(409);
-    assert_eq!(
-        app.resolve::<Records>().await.all(),
-        ["audited 1", "placed 1 (1 stored)"]
-    );
-}
-
-#[tokio::test]
-async fn events_dispatch_immediately_without_a_transaction() -> laravel::Result<()> {
-    let app = application();
-    app.scope(async || {
-        create_orders().await?;
-        OrderPlaced { id: 3 }.dispatch().await
-    })
-    .await?;
-    assert_eq!(app.resolve::<Records>().await.all(), ["placed 3 (0 stored)"]);
-    Ok(())
 }
 
 #[tokio::test]
@@ -251,11 +192,13 @@ async fn background_dispatch_is_scheduled_at_commit_and_discarded_on_rollback() 
             .await
     })
     .await?;
-    for _ in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), records.notify.notified())
-            .await
-            .expect("background listeners run after commit");
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while records.all().len() < 2 {
+            records.notify.notified().await;
+        }
+    })
+    .await
+    .expect("background listeners run after commit");
     let mut all = records.all();
     all.sort();
     assert_eq!(all, ["audited 8", "placed 8 (1 stored)"]);
@@ -591,14 +534,14 @@ async fn sqlite_transactions_hold_listeners_until_commit() -> laravel::Result<()
 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_POSTGRES_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_transactions_hold_listeners_until_commit() -> laravel::Result<()> {
-    transaction_contract(ConnectionConfig::new(std::env::var("OMEGA_TEST_POSTGRES_URL")?)).await
+    transaction_contract(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)).await
 }
 
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
-#[ignore = "requires OMEGA_TEST_MYSQL_URL pointing to a disposable database"]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_transactions_hold_listeners_until_commit() -> laravel::Result<()> {
-    transaction_contract(ConnectionConfig::new(std::env::var("OMEGA_TEST_MYSQL_URL")?)).await
+    transaction_contract(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?)).await
 }

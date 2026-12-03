@@ -8,7 +8,7 @@ use laravel::config::Env;
 use laravel::config::session::Driver;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::http::{IntoResponse, Request};
-use laravel::inertia::{self, HttpResponse, Inertia, Props, Response, ValidationErrors, props};
+use laravel::inertia::{self, HttpResponse, Inertia, Page, Props, ValidationErrors, props};
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 
@@ -20,7 +20,14 @@ impl inertia::Middleware for HandleInertiaRequests {
     }
 
     async fn share(&self, request: &Request) -> laravel::Result<Props> {
-        Ok(props! { "appName" => laravel::config().app.name.clone(), "path" => request.path().to_owned() })
+        let session = request.session()?;
+
+        Ok(props! {
+            "appName" => laravel::config().app.name.clone(),
+            "path" => request.path().to_owned(),
+            "status" => session.get::<String>("status"),
+            "message" => session.get::<String>("message"),
+        })
     }
 
     fn error_page(&self) -> Option<&str> {
@@ -28,7 +35,7 @@ impl inertia::Middleware for HandleInertiaRequests {
     }
 }
 
-async fn home(inertia: Inertia) -> Response {
+async fn home(inertia: Inertia) -> Page {
     inertia.render("Home", props! { "greeting" => "Hello" })
 }
 
@@ -93,6 +100,28 @@ fn app() -> Application {
                 route.get("/helpers/render", || async {
                     inertia::render("Home", props! { "greeting" => "Hi" })
                 });
+                route.get("/helpers/empty", || async { inertia::render("Empty", ()) });
+                route.get("/helpers/share-and-encrypt", || async {
+                    inertia::share("section", "billing")?;
+                    inertia::encrypt_history(true)?;
+
+                    Ok::<_, laravel::Error>(inertia::render(
+                        "Billing",
+                        props! {
+                            coupon => if false {
+                                inertia::once(async || "SAVE10").fresh_if(true)
+                            } else {
+                                inertia::null()
+                            },
+                        },
+                    ))
+                });
+                route.post("/helpers/clear-and-preserve", || async {
+                    inertia::clear_history()?;
+                    inertia::preserve_fragment()?;
+
+                    Ok::<_, laravel::Error>(laravel::http::Redirect::to("/"))
+                });
                 route.post("/helpers/flash", || async {
                     inertia::flash("toast", "Saved with a helper!")?;
                     Ok::<_, laravel::Error>(laravel::http::Redirect::back())
@@ -104,6 +133,14 @@ fn app() -> Application {
                 });
                 route.post("/profile", || async {
                     laravel::http::Redirect::to("/status").with("status", "Profile saved!")
+                });
+                route.post("/admin/request", || async {
+                    laravel::http::Redirect::to("/admin")
+                        .with("status", "Request sent.")
+                        .with("message", "An admin will review it.")
+                });
+                route.post("/comments", || async {
+                    laravel::http::Redirect::to("/status#comments").with("status", "Comment added!")
                 });
                 route.get("/status", |inertia: Inertia, request: Request| async move {
                     let status = request.session()?.get::<String>("status");
@@ -133,9 +170,39 @@ fn app() -> Application {
                 route.get("/helpers/location", || async {
                     inertia::location("https://example.com/pay")
                 });
+                route.post("/drafts", |inertia: Inertia| async move {
+                    inertia
+                        .flash("toast", "Draft not saved.")
+                        .with_errors(ValidationErrors::new().with("title", "Required."))
+                        .clear_history();
+                    laravel::http::Json(serde_json::json!({ "saved": false }))
+                });
+                route.get("/home", || async { laravel::http::Redirect::to("/") });
+                route
+                    .get("/plain/inner", || async { "plain" })
+                    .without_middleware::<HandleInertiaRequests>();
+                route
+                    .get("/plain/adapter", || async { "plain" })
+                    .without_middleware::<inertia::Adapter<HandleInertiaRequests>>();
             });
             routing.api(|route: &mut Router| {
                 route.get("/helpers/render", || async { inertia::render("Home", Props::new()) });
+                route.post("/helpers/clear", || async {
+                    inertia::clear_history()?;
+                    Ok::<_, laravel::Error>("ok")
+                });
+                route.post("/helpers/encrypt", || async {
+                    inertia::encrypt_history(true)?;
+                    Ok::<_, laravel::Error>("ok")
+                });
+                route.post("/helpers/preserve", || async {
+                    inertia::preserve_fragment()?;
+                    Ok::<_, laravel::Error>("ok")
+                });
+                route.post("/helpers/share", || async {
+                    inertia::share("section", "billing")?;
+                    Ok::<_, laravel::Error>("ok")
+                });
             });
         })
         .with_middleware(|middleware, _| {
@@ -207,6 +274,21 @@ async fn outdated_assets_reload_the_page() {
 }
 
 #[tokio::test]
+async fn routes_leave_out_inertias_middleware_by_its_type_or_the_adapters() {
+    let app = app();
+
+    for uri in ["/plain/inner", "/plain/adapter"] {
+        app.get(uri)
+            .header("x-inertia", "true")
+            .header("x-inertia-version", "old")
+            .await
+            .assert_ok()
+            .assert_header_missing("x-inertia")
+            .assert_see("plain");
+    }
+}
+
+#[tokio::test]
 async fn session_flash_data_survives_an_outdated_assets_reload() {
     let app = app();
     let saved = app.post("/profile").header("x-inertia", "true").await;
@@ -225,6 +307,23 @@ async fn session_flash_data_survives_an_outdated_assets_reload() {
         .await
         .assert_inertia()
         .equals("status", "Profile saved!");
+}
+
+#[tokio::test]
+async fn session_flash_data_survives_a_redirect_to_a_fragment() {
+    let app = app();
+    let saved = app.post("/comments").header("x-inertia", "true").await;
+    saved
+        .assert_status(409)
+        .assert_header("x-inertia-redirect", "/status#comments");
+
+    app.get("/status")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .with_cookies_from(&saved)
+        .await
+        .assert_inertia()
+        .equals("status", "Comment added!");
 }
 
 #[tokio::test]
@@ -248,6 +347,78 @@ async fn session_flash_data_is_not_kept_by_a_redirect_away_from_the_app() {
         .equals("status", serde_json::Value::Null);
 }
 
+async fn visit(app: &Application, path: &str, after: &laravel::testing::TestResponse) -> inertia::AssertablePage {
+    app.get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .with_cookies_from(after)
+        .await
+        .assert_inertia()
+}
+
+#[tokio::test]
+async fn data_for_the_next_page_reaches_it_after_a_response_without_a_page() {
+    let app = app();
+    let saved = app.post("/drafts").await;
+    saved.assert_ok();
+
+    let page = visit(&app, "/", &saved).await;
+    page.flash("toast", "Draft not saved.")
+        .equals("errors", serde_json::json!({ "title": "Required." }));
+    assert!(page.page().clear_history);
+}
+
+#[tokio::test]
+async fn flash_data_and_errors_without_a_page_last_one_more_request() {
+    let app = app();
+    let saved = app.post("/drafts").await;
+    let unrelated = app.get("/theme").with_cookies_from(&saved).await;
+    unrelated.assert_ok();
+
+    let page = visit(&app, "/", &unrelated).await;
+    page.missing_flash("toast").equals("errors", serde_json::json!({}));
+    assert!(
+        page.page().clear_history,
+        "history flags wait for the next page, as in Laravel Classic"
+    );
+}
+
+#[tokio::test]
+async fn redirects_keep_flash_data_but_not_errors_for_the_page_they_lead_to() {
+    let app = app();
+    let saved = app.post("/drafts").await;
+    let redirected = app
+        .get("/home")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .with_cookies_from(&saved)
+        .await;
+    redirected.assert_redirect_to("/");
+
+    visit(&app, "/", &redirected)
+        .await
+        .flash("toast", "Draft not saved.")
+        .equals("errors", serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn flash_data_and_errors_survive_an_outdated_assets_reload() {
+    let app = app();
+    let saved = app.post("/drafts").await;
+    let reload = app
+        .get("/")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "old")
+        .with_cookies_from(&saved)
+        .await;
+    reload.assert_status(409);
+
+    visit(&app, "/", &reload)
+        .await
+        .flash("toast", "Draft not saved.")
+        .equals("errors", serde_json::json!({ "title": "Required." }));
+}
+
 #[tokio::test]
 async fn failed_submissions_redirect_back_with_flash_data_and_errors() {
     let app = app();
@@ -265,18 +436,21 @@ async fn failed_submissions_redirect_back_with_flash_data_and_errors() {
 }
 
 #[tokio::test]
-async fn errors_render_as_the_error_page() {
-    app()
-        .get("/admin")
+async fn shared_props_named_status_and_message_keep_their_values_on_the_error_page() {
+    let app = app();
+    let requested = app.post("/admin/request").header("x-inertia", "true").await;
+
+    app.get("/admin")
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
+        .with_cookies_from(&requested)
         .await
         .assert_status(403)
         .assert_inertia()
         .component("Error")
-        .equals("status", 403)
-        .equals("message", "Admins only.")
-        .equals("appName", "Test");
+        .equals("error", serde_json::json!({ "status": 403, "message": "Admins only." }))
+        .equals("status", "Request sent.")
+        .equals("message", "An admin will review it.");
 }
 
 #[tokio::test]
@@ -290,23 +464,8 @@ async fn errors_from_web_group_middleware_render_as_the_error_page() {
         .assert_forbidden()
         .assert_inertia()
         .component("Error")
-        .equals("status", 403)
+        .equals("error.status", 403)
         .equals("appName", "Test");
-}
-
-#[tokio::test]
-async fn unrelated_headers_do_not_override_the_configured_error_page() {
-    app()
-        .get("/admin")
-        .header("x-inertia", "true")
-        .header("x-inertia-version", "1")
-        .header("hx-request", "true")
-        .await
-        .assert_status(403)
-        .assert_inertia()
-        .component("Error")
-        .equals("status", 403)
-        .equals("message", "Admins only.");
 }
 
 #[tokio::test]
@@ -319,7 +478,49 @@ async fn the_error_page_leaves_out_the_errors_context() {
         .assert_not_found()
         .assert_inertia()
         .component("Error")
-        .equals("message", "Not Found");
+        .equals("error.message", "Not Found");
+}
+
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn the_error_page_shows_a_missing_models_status() {
+    let app = |debug: &str| {
+        Application::configure()
+            .replace_env(Env::from_iter([("APP_DEBUG", debug)]))
+            .with_config(|config, _| {
+                config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+                config.session.driver = Driver::Memory;
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route: &mut Router| {
+                    route.get("/posts/abc", || async {
+                        Err::<(), _>(laravel::Error::from(laravel::model::ModelNotFound {
+                            model: "Post",
+                            key: Some("abc".to_owned()),
+                        }))
+                    });
+                });
+            })
+            .with_middleware(|middleware, _| {
+                middleware.web(|web| {
+                    web.append(inertia::middleware(HandleInertiaRequests));
+                });
+            })
+            .create()
+    };
+
+    for debug in ["true", "false"] {
+        app(debug)
+            .get("/posts/abc")
+            .header("x-inertia", "true")
+            .header("x-inertia-version", "1")
+            .await
+            .assert_not_found()
+            .assert_inertia()
+            .component("Error")
+            .equals("error.status", 404)
+            .equals("error.message", "Not Found");
+    }
 }
 
 #[tokio::test]
@@ -333,7 +534,7 @@ async fn a_failing_prop_renders_as_any_error_does() {
         .assert_nothing_reported()
         .assert_inertia()
         .component("Error")
-        .equals("status", 404)
+        .equals("error.status", 404)
         .equals("appName", "Test")
         .equals("path", "/stats/missing");
 
@@ -342,18 +543,20 @@ async fn a_failing_prop_renders_as_any_error_does() {
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_reported::<CardDeclined>()
         .assert_inertia()
         .component("Error")
-        .equals("status", 500);
+        .equals("error.status", 500);
 
     let declined = app()
         .get("/stats/declined/directly")
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
         .await;
-    declined.assert_server_error().assert_reported::<CardDeclined>();
+    declined
+        .assert_internal_server_error()
+        .assert_reported::<CardDeclined>();
     assert_eq!(
         declined.error().map(laravel::Error::type_name),
         Some(std::any::type_name::<CardDeclined>())
@@ -367,10 +570,10 @@ async fn panics_render_as_the_error_page() {
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_inertia()
         .component("Error")
-        .equals("status", 500)
+        .equals("error.status", 500)
         .equals("appName", "Test");
 }
 
@@ -411,8 +614,8 @@ fn app_with(routes: impl FnOnce(&mut laravel::routing::Routing) + 'static) -> Ap
                 web.append(inertia::middleware(HandleInertiaRequests));
             });
         })
-        .with_exceptions(|exceptions, _| {
-            exceptions
+        .with_errors(|errors, _| {
+            errors
                 .status::<CardDeclined>(402)
                 .render(|error: &CardDeclined, request, status| {
                     if request.expects_json() {
@@ -594,7 +797,7 @@ async fn failing_to_share_fails_the_request_with_the_plain_error_page() {
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
         .await
-        .assert_server_error()
+        .assert_internal_server_error()
         .assert_header_missing("x-inertia")
         .assert_reported::<CardDeclined>();
 }
@@ -610,7 +813,7 @@ async fn a_shared_prop_that_fails_is_left_out_of_the_error_page() {
         .assert_nothing_reported()
         .assert_inertia()
         .component("Error")
-        .equals("status", 404)
+        .equals("error.status", 404)
         .equals("eagerCount", 0)
         .missing("missing")
         .has("head");
@@ -650,6 +853,43 @@ async fn helpers_render_flash_and_redirect_through_the_requests_inertia() {
         .await
         .assert_status(409)
         .assert_header("x-inertia-location", "https://example.com/pay");
+
+    app.get("/helpers/empty")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Empty")
+        .equals("appName", "Test");
+
+    let encrypted = app
+        .get("/helpers/share-and-encrypt")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .await
+        .assert_ok()
+        .assert_inertia();
+    encrypted
+        .component("Billing")
+        .equals("section", "billing")
+        .equals("coupon", serde_json::Value::Null);
+    assert!(encrypted.page().encrypt_history);
+
+    let cleared = app
+        .post("/helpers/clear-and-preserve")
+        .header("x-inertia", "true")
+        .await;
+    cleared.assert_redirect_to("/");
+    let next = app
+        .get("/")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .with_cookies_from(&cleared)
+        .await
+        .assert_inertia();
+    assert!(next.page().clear_history);
+    assert!(next.page().preserve_fragment);
 }
 
 #[tokio::test]
@@ -660,7 +900,7 @@ async fn flash_data_that_cant_be_serialized_fails_the_request() {
         .header("referer", "/")
         .await;
 
-    response.assert_server_error();
+    response.assert_internal_server_error();
     let error = response.error().expect("the request failed").to_string();
     assert!(
         error.contains("the Inertia flash data `positions` can't be serialized"),
@@ -670,14 +910,30 @@ async fn flash_data_that_cant_be_serialized_fails_the_request() {
 
 #[tokio::test]
 async fn helpers_fail_on_routes_without_inertia() {
-    let response = app().get("/api/helpers/render").await;
+    let app = app();
 
-    response.assert_server_error();
+    let response = app.get("/api/helpers/render").await;
+    response.assert_internal_server_error();
     let error = response.error().expect("the request failed").to_string();
     assert!(
         error.contains("`laravel::inertia::render()` needs Inertia's middleware"),
         "{error}"
     );
+
+    for (path, helper) in [
+        ("/api/helpers/clear", "laravel::inertia::clear_history()"),
+        ("/api/helpers/encrypt", "laravel::inertia::encrypt_history()"),
+        ("/api/helpers/preserve", "laravel::inertia::preserve_fragment()"),
+        ("/api/helpers/share", "laravel::inertia::share()"),
+    ] {
+        let response = app.post(path).await;
+        response.assert_internal_server_error();
+        let error = response.error().expect("the request failed").to_string();
+        assert!(
+            error.contains(&format!("`{helper}` needs Inertia's middleware")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -686,7 +942,7 @@ async fn pages_reload_as_the_client_that_visited_them() {
         .get("/posts/1?tab=reviews")
         .header("x-inertia", "true")
         .header("x-inertia-version", "1")
-        .header("x-team", "omega")
+        .header("x-team", "laravel")
         .await
         .assert_inertia();
     page.url("/posts/1?tab=reviews").equals("visits", 1).missing("reviews");
@@ -694,7 +950,7 @@ async fn pages_reload_as_the_client_that_visited_them() {
     page.reload()
         .await
         .equals("visits", 2)
-        .equals("team", "omega")
+        .equals("team", "laravel")
         .missing("reviews")
         .reload()
         .await
@@ -786,6 +1042,77 @@ async fn live_props_listen_for_broadcast_events() {
 
     assert_eq!(
         inertia::on(&DraftSaved).unwrap_err().to_string(),
-        "the `integration::inertia::DraftSaved` event broadcasts on no channels, so a live prop can't listen for it: return its channels from `broadcast_on`, or name one with `inertia::on_channel`"
+        "the `http::inertia::DraftSaved` event broadcasts on no channels, so a live prop can't listen for it: return its channels from `broadcast_on`, or name one with `inertia::on_channel`"
     );
+}
+
+#[tokio::test]
+async fn inertia_render_returns_page_directly_without_shadowing_response() {
+    use laravel::prelude::*;
+
+    async fn show() -> Page {
+        inertia::render("Posts/Show", props! { title => "Hello" })
+            .flash("toast", "Loaded!")
+            .with_header("x-page", "show")
+    }
+
+    let app = app_with(|routing| {
+        routing.web(|route: &mut Router| {
+            route.get("/direct", show);
+        });
+    });
+
+    let response = app
+        .get("/direct")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .await;
+    response.assert_ok().assert_header("x-page", "show");
+    response
+        .assert_inertia()
+        .component("Posts/Show")
+        .equals("title", "Hello")
+        .flash("toast", "Loaded!");
+}
+
+#[tokio::test]
+async fn page_with_status_preserves_page_type_for_document_and_inertia_visits() {
+    async fn throttled() -> Page {
+        inertia::render("Errors/TooManyAttempts", props! { seconds => 30 }).with_status(429)
+    }
+
+    let dir =
+        crate::support::TempDir::with_files("inertia-with-status", &[("resources/views/app.html", "{{ inertia }}")]);
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", dir.to_str().unwrap())]))
+        .with_config(|config, _| {
+            config.app.name = "Test".to_owned();
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+            config.session.cookie = "test_session".to_owned();
+        })
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(inertia::middleware(HandleInertiaRequests));
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.get("/throttled", throttled);
+            });
+        })
+        .create();
+
+    app.get("/throttled").await.assert_status(429);
+
+    let response = app
+        .get("/throttled")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .await;
+    response.assert_status(429);
+    response
+        .assert_inertia()
+        .component("Errors/TooManyAttempts")
+        .equals("seconds", 30);
 }

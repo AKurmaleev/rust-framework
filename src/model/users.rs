@@ -6,10 +6,10 @@ use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 
+use super::Changes;
 use super::Model;
-use super::lifecycle::Changes;
-use super::query::{__query, key_is, on};
-use super::update::save;
+use super::query::{__query, key_is, query_of};
+use super::save;
 use super::write::key_of;
 use crate::Result;
 use crate::auth::__private::DerivedAuthenticatable;
@@ -18,8 +18,10 @@ use crate::container::Container;
 use crate::db::{Builder, Source, col};
 use crate::hash::PasswordHash;
 
-/// The [`UserProvider`] for a model that derives [`Authenticatable`](trait@Authenticatable), so the
-/// session guard finds users with the model's queries:
+/// The [`UserProvider`] for a model that derives [`Authenticatable`](trait@Authenticatable).
+///
+/// The session guard uses the model's queries to find users. Register the provider in
+/// `with_auth`:
 ///
 /// ```no_run
 /// use laravel::auth::{Authenticatable, RememberToken};
@@ -27,11 +29,13 @@ use crate::hash::PasswordHash;
 /// use laravel::model::{self, model};
 ///
 /// #[model]
-/// #[derive(Clone, Authenticatable)]
+/// #[derive(Authenticatable)]
 /// pub struct User {
 ///     pub id: i64,
 ///     pub email: String,
+///     #[serde(skip)]
 ///     pub password: PasswordHash,
+///     #[serde(skip)]
 ///     pub remember_token: Option<RememberToken>,
 /// }
 ///
@@ -40,19 +44,22 @@ use crate::hash::PasswordHash;
 /// });
 /// ```
 ///
-/// It finds a logged-in user by key, and a user logging in by the `email` field, or the field
-/// marked `#[auth(username)]`. A model without either doesn't compile:
+/// The provider finds a logged-in user by the model's key. It finds a user who is logging in by
+/// the `email` field, or by the field marked `#[auth(username)]`. A model with neither field
+/// doesn't compile:
 ///
 /// ```compile_fail,E0080
 /// # use laravel::auth::{Authenticatable, RememberToken};
 /// # use laravel::hash::PasswordHash;
 /// # use laravel::model::{self, model};
 /// #[model]
-/// #[derive(Clone, Authenticatable)]
+/// #[derive(Authenticatable)]
 /// pub struct User {
 ///     pub id: i64,
 ///     pub username: String,
+///     #[serde(skip)]
 ///     pub password: PasswordHash,
+///     #[serde(skip)]
 ///     pub remember_token: Option<RememberToken>,
 /// }
 ///
@@ -61,14 +68,13 @@ use crate::hash::PasswordHash;
 /// });
 /// ```
 ///
-/// A new password and an email verification update the model as `update!` does: they run the
-/// `updating` hook, set `updated_at`, and dispatch [`Updated`](super::Updated). A new remember
-/// token is bookkeeping for the session guard, so it writes only its column, without a hook, an
-/// event, or a new `updated_at`.
+/// When the provider saves a new password or an email verification, it updates the model the same
+/// way `update!` does. It runs the `updating` hook, sets `updated_at`, and dispatches
+/// [`Updated`](super::Updated). When it saves a new remember token, it writes only the token's
+/// column. It runs no hook, dispatches no event, and leaves `updated_at` unchanged.
 ///
-/// The provider has no conditions of its own. To keep some users from logging in, such as
-/// suspended accounts, implement [`UserProvider`] for a service of your own with the model's
-/// queries.
+/// The provider doesn't restrict which users may log in. To keep some users out, such as
+/// suspended accounts, implement [`UserProvider`] for your own service using the model's queries.
 pub struct Users<M>(PhantomData<fn() -> M>);
 
 impl<M> fmt::Debug for Users<M> {
@@ -102,10 +108,10 @@ where
             }
         };
         let Some(column) = M::META.columns.iter().find(|column| column.field == field) else {
-            return Err(crate::abort_with(
-                500,
-                format!("`{}`'s username field, `{field}`, isn't a column", M::META.name),
-            ));
+            return Err(crate::error::fail(format!(
+                "`{}`'s username field, `{field}`, isn't a column",
+                M::META.name
+            )));
         };
 
         __query::<M>()
@@ -126,7 +132,7 @@ where
         updated.set_remember_token(token.to_owned());
         let values = Changes::between(user.clone(), updated).values();
 
-        Builder::<M>::new(on::<M>(), Source::from(M::META.table))
+        Builder::<()>::new(query_of(user).on, Source::from(M::META.table))
             .filter(key_is::<M>(key_of(user)))
             .update(values)
             .await?;
@@ -135,10 +141,10 @@ where
 
     async fn mark_email_as_verified(&self, user: &M) -> Result<()> {
         let Some(verify) = crate::auth::verify_of::<M>() else {
-            return Err(crate::abort_with(
-                500,
-                format!("`{}` doesn't derive `MustVerifyEmail`", type_name::<M>()),
-            ));
+            return Err(crate::error::fail(format!(
+                "`{}` doesn't derive `MustVerifyEmail`",
+                type_name::<M>()
+            )));
         };
         let mut updated = user.clone();
         verify(&mut updated);
