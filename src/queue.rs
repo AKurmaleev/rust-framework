@@ -111,7 +111,11 @@
 //! Model, Option and Vec special fields retain the instance's resolved database name and reload
 //! current writer state. All special references in one restoring value are checked before any
 //! model SQL; the same model type cannot mix connections. Configured names are not permissions.
-//! Legacy payloads remain readable with a warning; keep version 2 readers during rollback.
+//! Legacy payloads remain readable with a warning. Envelope 2 requires a separate
+//! `model_data_version` and `required_capabilities`; retained connections require `model-data-v2`.
+//! Identity-only readers reject ownership requirements and any `unique` presence, including null.
+//! Drain/isolate older workers and retained callback execution before enabling new writers: old
+//! member/callback readers may ignore added metadata. Rollback must retain every required reader.
 //! This is not a historical snapshot, nested-Serde or chain-wide authorization guarantee.
 
 pub(crate) use laravel_queue::queue::*;

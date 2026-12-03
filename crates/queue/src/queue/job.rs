@@ -349,37 +349,37 @@ impl __Registration {
         (self.options)()
     }
 
-    /// Restore the job from `data`, then return the future that runs it.
+    /// Restore the selected model-data format, not the envelope version.
     pub(crate) fn run(
         &self,
-        version: u32,
+        model_data_version: u32,
         data: Value,
         attempt: Arc<Attempt>,
     ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>> {
-        (self.run)(version, data, attempt)
+        (self.run)(model_data_version, data, attempt)
     }
 
     /// Restore the job from `data`, then return the future that runs its `failed` hook.
     pub(crate) fn failed<'a>(
         &self,
-        version: u32,
+        model_data_version: u32,
         data: Value,
         error: &'a Error,
         attempt: &'a Attempt,
     ) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>> {
-        (self.failed)(version, data, error, attempt)
+        (self.failed)(model_data_version, data, error, attempt)
     }
 }
 
 inventory::collect!(__Registration);
 
 fn run<J: Job>(
-    version: u32,
+    model_data_version: u32,
     data: Value,
     attempt: Arc<Attempt>,
 ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<()>>>> {
     Box::pin(async move {
-        let job = restore::<J>(version, data).await?;
+        let job = restore::<J>(model_data_version, data).await?;
 
         Ok(Box::pin(async move {
             let middleware = job.middleware();
@@ -399,21 +399,21 @@ fn run<J: Job>(
 }
 
 fn failed<'a, J: Job>(
-    version: u32,
+    model_data_version: u32,
     data: Value,
     error: &'a Error,
     attempt: &'a Attempt,
 ) -> BoxFuture<'a, Result<BoxFuture<'a, Result<()>>>> {
     Box::pin(async move {
-        let job = restore::<J>(version, data).await?;
+        let job = restore::<J>(model_data_version, data).await?;
 
         Ok(Box::pin(job.failed(error, attempt)) as BoxFuture<'a, Result<()>>)
     })
 }
 
-pub(crate) async fn restore<J: Job>(version: u32, data: Value) -> Result<J> {
-    super::queueable::check_version(version)?;
-    J::__restore_versioned(data, version)
+pub(crate) async fn restore<J: Job>(model_data_version: u32, data: Value) -> Result<J> {
+    super::queueable::check_version(model_data_version)?;
+    J::__restore_versioned(data, model_data_version)
         .await
         .map_err(|error| super::queueable::restore_error("job", J::NAME, error))
 }

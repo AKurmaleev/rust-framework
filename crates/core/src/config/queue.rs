@@ -137,7 +137,7 @@ pub enum ModelReferenceFormat {
     /// Compatible key-only references. The loaded connection is not retained.
     #[default]
     Legacy,
-    /// Explicit connection and key references, in version 2 payloads.
+    /// Connection/key model data 2, in a described envelope requiring `model-data-v2`.
     ConnectionV2,
 }
 

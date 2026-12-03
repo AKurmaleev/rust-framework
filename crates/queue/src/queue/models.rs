@@ -106,7 +106,7 @@ impl<M: Model> Group for Rows<M> {
 fn key<M: Model>(model: &M, name: &str, rows: &mut ModelRows) -> Result<serde_json::Value> {
     let key = serde_json::to_value(M::META.key.get(model))
         .map_err(|error| __undecodable(format!("field `{name}`: {error}")))?;
-    if rows.version() == 1 {
+    if rows.model_data_version() == 1 {
         return Ok(key);
     }
     rows.reference()?;
@@ -165,7 +165,7 @@ impl<T: __Models> ModelField<T> for Field<T> {
             false => stored,
         };
         let stored = stored.ok_or_else(|| __undecodable(format!("missing field `{name}`")))?;
-        let keys: T::Keys = if rows.version() == 1 {
+        let keys: T::Keys = if rows.model_data_version() == 1 {
             serde_json::from_value(stored).map_err(|error| __undecodable(format!("field `{name}`: {error}")))?
         } else {
             rows.admit_references(T::reference_count(&stored))?;

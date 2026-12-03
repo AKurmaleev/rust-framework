@@ -152,6 +152,7 @@ pub(super) fn send(
     delay: Option<Duration>,
 ) -> BoxFuture<'static, Result<()>> {
     let push = move || async move {
+        payload.model_data_version()?;
         let (delay, claim) = debounce::claim(&mut payload, delay).await?;
         if manager.fakes.record(&payload, &connection, &queue, delay) {
             return Ok(());
@@ -301,6 +302,9 @@ impl IntoFuture for PendingBulk {
 }
 
 async fn send_bulk(manager: Inject<QueueManager>, payloads: Vec<(Payload, String, String)>) -> Result<()> {
+    for (payload, _, _) in &payloads {
+        payload.model_data_version()?;
+    }
     let mut target: Option<(String, String)> = None;
     let mut group = Vec::new();
     for (payload, connection, queue) in payloads {
@@ -343,6 +347,7 @@ pub(super) async fn run_now<J: Job>(job: J, caller: &'static Location<'static>) 
     let queue = J::options().queue.unwrap_or("default");
     let mut payload = Payload::new(EncodedJob::new(job)?, &context.values());
     payload.debounce_id = None;
+    payload.model_data_version()?;
     if manager.fakes.record(&payload, "sync", queue, Duration::ZERO) {
         return Ok(());
     }

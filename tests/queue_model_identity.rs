@@ -837,6 +837,9 @@ async fn reader_first_keeps_the_legacy_writer_and_reads_an_explicit_v2_fixture()
             assert_eq!(payload["version"], 1);
             assert_eq!(payload["data"], serde_json::json!({"user":42}));
             payload["version"] = 2.into();
+            payload["model_data_version"] = 2.into();
+            payload["required_capabilities"] = serde_json::json!(["model-data-v2"]);
+            payload["trace"] = serde_json::json!({});
             payload["data"] = serde_json::json!({"user":{"connection":"identity_a","key":42}});
         })
         .await?;
@@ -943,6 +946,306 @@ impl FailIdentity {
 
     async fn failed(self, records: Inject<Records>) {
         records.push(format!("failed {}", self.user.name));
+    }
+}
+
+#[tokio::test]
+async fn unsupported_unique_presence_is_rejected_before_model_sql_and_failed_hooks() {
+    with_identity_fixture(async |app| {
+        app.scope(async || {
+            let user = IdentityUser::query().connection("identity_a").find_or_fail(42).await?;
+            FailIdentity { user }.dispatch().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        rewrite_payload(app, |payload| {
+            payload["model_data_version"] = 2.into();
+            payload["required_capabilities"] = serde_json::json!(["model-data-v2"]);
+            payload["unique"] = serde_json::Value::Null;
+        })
+        .await?;
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        app.scope(async || {
+            let capture = Arc::clone(&attempts);
+            db::manager().before_executing(move |query| {
+                if query.sql.contains("queue_identity_") {
+                    capture.lock().unwrap().push(query.sql.clone());
+                }
+                Ok(())
+            });
+        })
+        .await;
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        assert!(
+            attempts.lock().unwrap().is_empty(),
+            "unsupported ownership must reject before any model SQL"
+        );
+        assert!(
+            app.resolve::<Records>().await.all().is_empty(),
+            "the failed hook must not restore either"
+        );
+        let errors = app
+            .scope(async || {
+                db::connection("identity_queue")?
+                    .query("SELECT error FROM failed_jobs")
+                    .select_as::<String>()
+                    .await
+            })
+            .await?;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("queued wire"), "{errors:?}");
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_wire_descriptors_never_restore_models_or_invoke_failed_hooks() {
+    for case in [
+        "bare-v2",
+        "missing-model",
+        "missing-requirements",
+        "null-model",
+        "null-requirements",
+        "scalar-requirements",
+        "empty-requirements",
+        "duplicate-requirement",
+        "unknown-requirement",
+        "too-many-requirements",
+        "unknown-model",
+        "mismatched-model",
+        "unlisted-unique",
+        "listed-unique",
+        "unique-only",
+        "unknown-field",
+        "legacy-model",
+        "legacy-unique",
+    ] {
+        with_identity_fixture(async |app| {
+            app.scope(async || {
+                let user = IdentityUser::query().connection("identity_a").find_or_fail(42).await?;
+                FailIdentity { user }.dispatch().await?;
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            rewrite_payload(app, |payload| match case {
+                "bare-v2" => {
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("model_data_version")
+                        .expect("descriptor");
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("required_capabilities")
+                        .expect("requirements");
+                }
+                "missing-model" => {
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("model_data_version")
+                        .expect("descriptor");
+                }
+                "missing-requirements" => {
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("required_capabilities")
+                        .expect("requirements");
+                }
+                "null-model" => payload["model_data_version"] = serde_json::Value::Null,
+                "null-requirements" => payload["required_capabilities"] = serde_json::Value::Null,
+                "scalar-requirements" => payload["required_capabilities"] = "model-data-v2".into(),
+                "empty-requirements" => payload["required_capabilities"] = serde_json::json!([]),
+                "duplicate-requirement" => {
+                    payload["required_capabilities"] = serde_json::json!(["model-data-v2", "model-data-v2"])
+                }
+                "unknown-requirement" => payload["required_capabilities"] = serde_json::json!(["future-execution"]),
+                "too-many-requirements" => {
+                    payload["required_capabilities"] =
+                        serde_json::json!(["model-data-v2", "unique-ownership-v1", "model-data-v2"])
+                }
+                "unknown-model" => payload["model_data_version"] = 99.into(),
+                "mismatched-model" => payload["model_data_version"] = 1.into(),
+                "unlisted-unique" => payload["unique"] = serde_json::json!({"seal":"opaque-not-authenticated"}),
+                "listed-unique" => {
+                    payload["unique"] = serde_json::Value::Null;
+                    payload["required_capabilities"] = serde_json::json!(["model-data-v2", "unique-ownership-v1"]);
+                }
+                "unique-only" => {
+                    payload["model_data_version"] = 1.into();
+                    payload["required_capabilities"] = serde_json::json!(["unique-ownership-v1"]);
+                    payload["unique"] = serde_json::json!({"seal":"fixture-not-authenticated"});
+                    payload["data"]["user"] = 42.into();
+                }
+                "unknown-field" => payload["future_execution"] = true.into(),
+                "legacy-model" => payload["version"] = 1.into(),
+                "legacy-unique" => {
+                    payload["version"] = 1.into();
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("model_data_version")
+                        .expect("descriptor");
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("required_capabilities")
+                        .expect("requirements");
+                    payload["data"]["user"] = 42.into();
+                    payload["unique"] = serde_json::Value::Null;
+                }
+                _ => unreachable!(),
+            })
+            .await?;
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            app.scope(async || {
+                let capture = Arc::clone(&attempts);
+                db::manager().before_executing(move |query| {
+                    if query.sql.contains("queue_identity_") {
+                        capture.lock().unwrap().push(query.sql.clone());
+                    }
+                    Ok(())
+                });
+            })
+            .await;
+            app.command("queue:work --stop-when-empty").await.assert_successful();
+            assert!(attempts.lock().unwrap().is_empty(), "{case}: no model SQL");
+            assert!(
+                app.resolve::<Records>().await.all().is_empty(),
+                "{case}: no failed hook"
+            );
+            let errors = app
+                .scope(async || {
+                    db::connection("identity_queue")?
+                        .query("SELECT error FROM failed_jobs")
+                        .select_as::<String>()
+                        .await
+                })
+                .await?;
+            assert_eq!(errors.len(), 1, "{case}");
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn unsupported_nested_wire_is_rejected_before_the_first_job_runs() {
+    for case in [
+        "job",
+        "callback",
+        "batch-job",
+        "batch-then",
+        "batch-catch",
+        "batch-finally",
+        "continuation",
+    ] {
+        with_identity_fixture(async |app| {
+            app.scope(async || {
+                let user = IdentityUser::query().connection("identity_a").find_or_fail(42).await?;
+                FailIdentity { user }.dispatch().await?;
+                Ok::<_, laravel::Error>(())
+            }).await?;
+            rewrite_payload(app, |payload| {
+                let job = serde_json::json!({"id":"00000000-0000-4000-8000-000000000001", "job":"models.connection-identity", "data":{"user":{"connection":"identity_a","key":42}}, "version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"unique":null});
+                let callback = serde_json::json!({"callback":"models.identity-callback", "data":{"user":{"connection":"identity_a","key":42}}, "version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"unique":null});
+                let mut batch = serde_json::json!({"id":"00000000-0000-4000-8000-000000000002","jobs":[],"options":{}});
+                payload["chain"] = match case {
+                    "job" => serde_json::json!({"jobs":[job]}),
+                    "callback" => serde_json::json!({"catch":[callback]}),
+                    _ => {
+                        match case {
+                            "batch-job" => batch["jobs"] = serde_json::json!([{"jobs":[job]}]),
+                            "batch-then" => batch["options"]["then"] = serde_json::json!([callback]),
+                            "batch-catch" => batch["options"]["catch"] = serde_json::json!([callback]),
+                            "batch-finally" => batch["options"]["finally"] = serde_json::json!([callback]),
+                            "continuation" => batch["options"]["continuation"] = serde_json::json!({"chain":{"jobs":[job]}}),
+                            _ => unreachable!(),
+                        }
+                        serde_json::json!({"jobs":[{"batch":batch}]})
+                    }
+                };
+            }).await?;
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            app.scope(async || {
+                let capture = Arc::clone(&attempts);
+                db::manager().before_executing(move |query| {
+                    if query.sql.contains("queue_identity_") { capture.lock().unwrap().push(query.sql.clone()); }
+                    Ok(())
+                });
+            }).await;
+            app.command("queue:work --stop-when-empty").await.assert_successful();
+            assert!(attempts.lock().unwrap().is_empty(), "{case}: the earlier job must not run");
+            assert!(app.resolve::<Records>().await.all().is_empty(), "{case}: no earlier failure callback");
+            let errors = app.scope(async || {
+                db::connection("identity_queue")?.query("SELECT error FROM failed_jobs").select_as::<String>().await
+            }).await?;
+            assert_eq!(errors.len(), 1, "{case}");
+            Ok(())
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_retained_links_do_not_hide_reserved_job_metadata() {
+    for case in ["malformed-job-with-batch", "ownership-on-batch-wrapper"] {
+        with_identity_fixture(async |app| {
+            app.scope(async || {
+                let user = IdentityUser::query().connection("identity_a").find_or_fail(42).await?;
+                FailIdentity { user }.dispatch().await?;
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            rewrite_payload(app, |payload| {
+                let mut link = serde_json::json!({"batch":{"id":"00000000-0000-4000-8000-000000000002","jobs":[]}});
+                if case == "malformed-job-with-batch" {
+                    link["job"] = "models.connection-identity".into();
+                    link["id"] = "00000000-0000-4000-8000-000000000001".into();
+                    link["data"] = serde_json::json!({"user":{"connection":"identity_a","key":42}});
+                    link["version"] = 2.into();
+                    link["model_data_version"] = serde_json::Value::Null;
+                    link["required_capabilities"] = serde_json::json!(["model-data-v2"]);
+                } else {
+                    link["unique"] = serde_json::Value::Null;
+                }
+                payload["chain"] = serde_json::json!({"jobs":[link]});
+            })
+            .await?;
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            app.scope(async || {
+                let capture = Arc::clone(&attempts);
+                db::manager().before_executing(move |query| {
+                    if query.sql.contains("queue_identity_") {
+                        capture.lock().unwrap().push(query.sql.clone());
+                    }
+                    Ok(())
+                });
+            })
+            .await;
+            app.command("queue:work --stop-when-empty").await.assert_successful();
+            assert!(
+                attempts.lock().unwrap().is_empty(),
+                "{case}: untagged fallback must not bypass admission"
+            );
+            assert!(
+                app.resolve::<Records>().await.all().is_empty(),
+                "{case}: no earlier handler or failed hook"
+            );
+            let errors = app
+                .scope(async || {
+                    db::connection("identity_queue")?
+                        .query("SELECT error FROM failed_jobs")
+                        .select_as::<String>()
+                        .await
+                })
+                .await?;
+            assert_eq!(errors.len(), 1, "{case}");
+            Ok(())
+        })
+        .await;
     }
 }
 
@@ -1227,6 +1530,66 @@ struct IdentityCallback {
 impl IdentityCallback {
     async fn catch(self, _error: &laravel::Error, records: Inject<Records>) {
         records.push(format!("callback {}", self.user.name));
+    }
+}
+
+#[tokio::test]
+async fn nested_members_retain_their_model_data_version_under_a_legacy_root() {
+    for case in ["job", "callback"] {
+        with_identity_fixture(async |app| {
+            app.scope(async || {
+                let user = IdentityUser::query().connection("identity_a").find_or_fail(42).await?;
+                if case == "job" {
+                    laravel::queue::chain((ObserveIdentity { user: user.clone() }, ObserveIdentity { user })).await?;
+                } else {
+                    laravel::queue::chain((FailIdentity { user: user.clone() },))
+                        .catch(IdentityCallback { user })
+                        .await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+            rewrite_payload(app, |payload| {
+                payload["version"] = 1.into();
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("model_data_version")
+                    .expect("root model descriptor");
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("required_capabilities")
+                    .expect("root capabilities");
+                payload["data"]["user"] = 42.into();
+                let member = if case == "job" {
+                    &payload["chain"]["jobs"][0]
+                } else {
+                    &payload["chain"]["catch"][0]
+                };
+                assert_eq!(member["version"], 2);
+                assert_eq!(member["model_data_version"], 2);
+                assert_eq!(member["required_capabilities"], serde_json::json!(["model-data-v2"]));
+            })
+            .await?;
+            app.command("queue:work --stop-when-empty").await.assert_successful();
+            let observed = app.resolve::<Records>().await.all();
+            if case == "job" {
+                assert_eq!(
+                    observed,
+                    [
+                        "middleware B-current",
+                        "handler 42 B-current",
+                        "middleware A-current",
+                        "handler 42 A-current"
+                    ]
+                );
+            } else {
+                assert_eq!(observed, ["callback A-current", "failed A-after-handle"]);
+            }
+            Ok(())
+        })
+        .await;
     }
 }
 

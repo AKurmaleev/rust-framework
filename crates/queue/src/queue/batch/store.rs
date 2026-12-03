@@ -339,8 +339,10 @@ fn batch(id: BatchId, (name, total, pending, failed, created_at, cancelled_at, f
 }
 
 fn decode_options(options: &str) -> Result<Options> {
-    serde_json::from_str(options)
-        .map_err(|error| crate::error::fail(format!("a batch's options couldn't be read: {error}")))
+    let options: Options = serde_json::from_str(options)
+        .map_err(|error| crate::error::fail(format!("a batch's options couldn't be read: {error}")))?;
+    options.check_wire()?;
+    Ok(options)
 }
 
 fn count(len: usize) -> i64 {

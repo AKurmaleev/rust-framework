@@ -28,7 +28,10 @@ mod queueable;
 mod redis;
 #[cfg(feature = "sqs")]
 mod sqs;
+mod wire;
 mod worker;
+
+const SUPPORTED_WIRE_CAPABILITIES: &[&str] = &[wire::MODEL_DATA_V2];
 
 #[cfg(feature = "redis")]
 use crate::container::ContainerInternals as _;
@@ -431,6 +434,7 @@ impl QueueManager {
     }
 
     async fn push(&self, connection: &str, queue: &str, payload: &Payload, delay: Duration) -> Result<()> {
+        payload.model_data_version()?;
         let connection = self.target(connection)?;
         match self.connection(connection)? {
             ConnectionConfig::Discard => Ok(()),
@@ -445,6 +449,9 @@ impl QueueManager {
     }
 
     pub(crate) async fn bulk(&self, connection: &str, queue: &str, payloads: &[Payload]) -> Result<()> {
+        for payload in payloads {
+            payload.model_data_version()?;
+        }
         let connection = self.target(connection)?;
         if matches!(self.connection(connection)?, ConnectionConfig::Discard) {
             return Ok(());

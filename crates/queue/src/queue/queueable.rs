@@ -68,7 +68,7 @@ pub type Collect<T> = fn(Value, &mut ModelRows) -> Result<Pending<T>>;
 /// Fails when a field doesn't decode.
 #[doc(hidden)]
 pub fn __assemble<T>(stored: Value, collect: Collect<T>, rows: &ModelRows) -> Result<T> {
-    let mut decoded = ModelRows::with_version(rows.version);
+    let mut decoded = ModelRows::with_model_data_version(rows.model_data_version);
     decoded.policy = rows.policy.clone();
     let pending = collect(stored, &mut decoded)?;
     decoded.validate()?;
@@ -91,7 +91,7 @@ pub async fn __restore<T>(stored: Value, collect: Collect<T>) -> Result<T> {
 #[doc(hidden)]
 pub async fn __restore_versioned<T>(stored: Value, collect: Collect<T>, version: u32) -> Result<T> {
     check_version(version)?;
-    let mut rows = ModelRows::with_version(version);
+    let mut rows = ModelRows::with_model_data_version(version);
     let pending = collect(stored, &mut rows)?;
     rows.load().await?;
 
@@ -169,8 +169,11 @@ pub use crate::__serde_queueable as serde_queueable;
 /// read from, enable [`ModelReferenceFormat::ConnectionV2`](crate::config::queue::ModelReferenceFormat::ConnectionV2)
 /// in `config.queue.model_references.format` and explicitly allow the trusted database names in
 /// `config.queue.model_references.allowed_connections`. Upgrade all readers before enabling it.
-/// The reader selects the decoder from the retained version, not the shape of a key or the current
-/// writer setting. A legacy object-shaped key therefore cannot be mistaken for a new reference.
+/// The reader selects the decoder from retained `model_data_version`, independently of the
+/// envelope `version`, key shape or current writer setting. Envelope 2 requires descriptors and
+/// `required_capabilities`; model data 2 requires `model-data-v2`. Legacy object-shaped keys are
+/// never mistaken for references. Identity-only readers reject any ownership requirement or
+/// `unique` presence, including null. Capabilities are requirements, not authorization.
 ///
 /// The worker validates every special model/Option/Vec reference in the restoring value before
 /// any model SQL. Same-type mixed connections reject across all fields, including fake dispatch;
@@ -185,10 +188,11 @@ pub use crate::__serde_queueable as serde_queueable;
 ///
 /// Legacy payloads retain declared/default lookup behavior and emit an identity-not-retained
 /// warning. Failed hooks, queued model listeners, callbacks and fake assembly use the same
-/// selected format; each independently retained chain/callback value keeps its own version.
-/// A rollback must keep readers for version 2 payloads until all retained work is drained.
-/// Manual `Queueable` implementations remain legacy-only unless they implement the hidden
-/// versioned method; prefer the derive for automatic model references.
+/// selected format; each retained chain/callback value keeps its own model-data descriptor.
+/// Drain/isolate old workers and callback execution before enabling new writers: old nested
+/// readers may ignore added metadata. Rollback must keep every required reader until work is
+/// drained. Manual `Queueable` implementations remain model-data-1-only unless they implement
+/// the hidden versioned method, independently of envelope version; prefer the derive for models.
 ///
 /// Before the job runs, the worker reads the rows from the database's writer connection, with one
 /// query per model type and without relationships. A `Vec` field leaves out the models whose rows
@@ -519,7 +523,7 @@ impl<T: Serialize + DeserializeOwned> SerdeField<T> for &Field<T> {
 /// stores, for a queue fake to read back.
 #[doc(hidden)]
 pub struct ModelRows {
-    version: u32,
+    model_data_version: u32,
     policy: crate::config::queue::ModelReferences,
     #[cfg(feature = "database")]
     references: usize,
@@ -534,13 +538,6 @@ impl fmt::Debug for ModelRows {
     }
 }
 
-pub(crate) const fn legacy_version() -> u32 {
-    1
-}
-pub(crate) fn is_legacy(version: &u32) -> bool {
-    *version == 1
-}
-
 /// Reject unsupported retained formats before collecting model references.
 #[doc(hidden)]
 pub fn check_version(version: u32) -> Result<()> {
@@ -552,14 +549,14 @@ pub fn check_version(version: u32) -> Result<()> {
 
 impl Default for ModelRows {
     fn default() -> Self {
-        Self::with_version(1)
+        Self::with_model_data_version(super::wire::LEGACY_MODEL_DATA_VERSION)
     }
 }
 
 impl ModelRows {
-    pub(crate) fn with_version(version: u32) -> Self {
+    pub(crate) fn with_model_data_version(model_data_version: u32) -> Self {
         Self {
-            version,
+            model_data_version,
             policy: crate::context::Context::current()
                 .map(|_| crate::config().queue.model_references.clone())
                 .unwrap_or_default(),
@@ -577,15 +574,15 @@ impl ModelRows {
         let format = crate::context::Context::current()
             .map(|_| crate::config().queue.model_references.format)
             .unwrap_or_default();
-        let version = match format {
-            ModelReferenceFormat::Legacy => 1,
-            ModelReferenceFormat::ConnectionV2 => 2,
+        let model_data_version = match format {
+            ModelReferenceFormat::Legacy => super::wire::LEGACY_MODEL_DATA_VERSION,
+            ModelReferenceFormat::ConnectionV2 => super::wire::CONNECTION_MODEL_DATA_VERSION,
         };
-        Self::with_version(version)
+        Self::with_model_data_version(model_data_version)
     }
 
-    pub(crate) fn version(&self) -> u32 {
-        self.version
+    pub(crate) fn model_data_version(&self) -> u32 {
+        self.model_data_version
     }
 
     #[cfg(feature = "database")]

@@ -14,7 +14,7 @@ use super::dispatch::{own_queue, send};
 use super::fake::Dispatched;
 use super::payload::Payload;
 use super::queueable::ModelRows;
-use super::{Job, JobId, QueueManager};
+use super::{Job, JobId, JobOptions, QueueManager};
 use crate::context::{Context, Internals, Values};
 use crate::time::Moment;
 use crate::{Error, Result};
@@ -27,10 +27,30 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodedJob {
     #[serde(
-        default = "super::queueable::legacy_version",
-        skip_serializing_if = "super::queueable::is_legacy"
+        default = "super::wire::legacy_envelope_version",
+        skip_serializing_if = "super::wire::is_legacy_envelope_version"
     )]
     pub(crate) version: u32,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) model_data_version: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::requirements",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) required_capabilities: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) unique: Option<super::wire::IgnoredMetadata>,
+    #[serde(flatten, skip_serializing)]
+    pub(crate) unknown_fields: super::wire::UnknownFields,
     pub(crate) id: JobId,
     pub(crate) job: String,
     pub(crate) data: Value,
@@ -60,12 +80,34 @@ impl EncodedJob {
     ///
     /// Fails when encoding the job fails.
     pub fn from_ref<J: Job>(job: &J) -> Result<Self> {
-        let debounce_id = J::options().debounce_for.map(|_| job.debounce_id());
+        Self::from_ref_with_options(job, &J::options())
+    }
+
+    pub(crate) fn model_data_version(&self) -> Result<u32> {
+        self.unknown_fields.check(self.version)?;
+        super::wire::check_format(
+            self.version,
+            self.model_data_version,
+            self.required_capabilities.as_deref(),
+            self.unique.is_some(),
+            super::SUPPORTED_WIRE_CAPABILITIES,
+            false,
+        )
+    }
+
+    pub(crate) fn from_ref_with_options<J: Job>(job: &J, options: &JobOptions) -> Result<Self> {
+        let debounce_id = options.debounce_for.map(|_| job.debounce_id());
         let mut rows = ModelRows::for_dispatch();
         let data = super::queueable::store("job", J::NAME, job, &mut rows)?;
 
+        let (version, model_data_version, required_capabilities) =
+            super::wire::for_write(rows.model_data_version(), false);
         Ok(Self {
-            version: rows.version(),
+            version,
+            model_data_version,
+            required_capabilities,
+            unique: None,
+            unknown_fields: super::wire::UnknownFields::default(),
             id: JobId::generate(),
             job: J::NAME.to_owned(),
             data,
@@ -80,11 +122,51 @@ impl EncodedJob {
 /// A step is either a job or a batch. The chain continues after a batch once all of the batch's
 /// jobs have run.
 #[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Link {
     Job(EncodedJob),
     Batch { batch: Box<BatchSpec> },
+}
+
+impl<'de> Deserialize<'de> for Link {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct BatchLink {
+            batch: Box<BatchSpec>,
+            #[serde(default, deserialize_with = "super::wire::present")]
+            job: Option<super::wire::IgnoredMetadata>,
+            #[serde(default, deserialize_with = "super::wire::present")]
+            model_data_version: Option<super::wire::IgnoredMetadata>,
+            #[serde(default, deserialize_with = "super::wire::present")]
+            required_capabilities: Option<super::wire::IgnoredMetadata>,
+            #[serde(default, deserialize_with = "super::wire::present")]
+            unique: Option<super::wire::IgnoredMetadata>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum ReadLink {
+            Job(EncodedJob),
+            Batch(BatchLink),
+        }
+        match ReadLink::deserialize(deserializer)? {
+            ReadLink::Job(job) => Ok(Self::Job(job)),
+            ReadLink::Batch(batch) => {
+                // Untagged fallback must not turn a malformed described job into a batch.
+                // Ordinary unrelated legacy metadata is still ignored on a batch wrapper.
+                if batch.job.is_some()
+                    || batch.model_data_version.is_some()
+                    || batch.required_capabilities.is_some()
+                    || batch.unique.is_some()
+                {
+                    return Err(serde::de::Error::custom(
+                        "queued wire: reserved metadata on a batch link",
+                    ));
+                }
+                Ok(Self::Batch { batch: batch.batch })
+            }
+        }
+    }
 }
 
 impl Link {
@@ -199,6 +281,21 @@ pub struct Chain {
 }
 
 impl Chain {
+    pub(crate) fn check_wire(&self) -> Result<()> {
+        for link in &self.jobs {
+            match link {
+                Link::Job(job) => {
+                    job.model_data_version()?;
+                }
+                Link::Batch { batch } => batch.check_wire()?,
+            }
+        }
+        for callback in &self.catch {
+            callback.model_data_version()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -226,6 +323,8 @@ impl Chain {
         values: &Values,
         member_of: Option<BatchId>,
     ) -> Result<(Payload, String, String)> {
+        job.model_data_version()?;
+        self.check_wire()?;
         let (connection, queue) = self.route(manager, &job.job)?;
         let mut payload = Payload::new(job, values);
         payload.batch = member_of;
@@ -240,6 +339,7 @@ impl Chain {
         values: &Values,
         member_of: Option<BatchId>,
     ) -> Result<Result<(Payload, String, String), Self>> {
+        self.check_wire()?;
         if self.jobs.is_empty() {
             return Ok(Err(self));
         }
@@ -268,6 +368,7 @@ impl Chain {
         let context = context.clone();
 
         Box::pin(async move {
+            self.check_wire()?;
             if self.jobs.is_empty() {
                 return Ok(());
             }
@@ -280,6 +381,10 @@ impl Chain {
     }
 
     pub(crate) async fn call_catch(&self, error: &Error, context: &Context) {
+        if let Err(protocol) = self.check_wire() {
+            context.report(protocol);
+            return;
+        }
         for callback in &self.catch {
             callback.call(Point::Catch(None, error), context).await;
         }

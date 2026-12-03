@@ -17,11 +17,29 @@ use crate::context::{Context, Internals, Values};
 use crate::errors::panic;
 use crate::{Error, Result};
 
-const VERSION: u32 = 1;
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub(crate) version: u32,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) model_data_version: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::requirements",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) required_capabilities: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "super::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) unique: Option<super::wire::IgnoredMetadata>,
+    #[serde(flatten, skip_serializing)]
+    pub(crate) unknown_fields: super::wire::UnknownFields,
     pub(crate) id: JobId,
     pub(crate) job: String,
     /// What `queue:work` and `queue:failed` call the job, when the job's name doesn't say, such
@@ -48,6 +66,9 @@ pub struct Payload {
     #[cfg(feature = "opentelemetry")]
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub(crate) trace: std::collections::HashMap<String, String>,
+    #[cfg(not(feature = "opentelemetry"))]
+    #[serde(default, deserialize_with = "super::wire::present", skip_serializing)]
+    pub(crate) trace: Option<super::wire::IgnoredMetadata>,
     /// The job's models as they were dispatched, which a queue fake's assertions read.
     #[serde(skip)]
     pub(crate) dispatched: Dispatched,
@@ -89,6 +110,10 @@ impl Payload {
     pub fn new(job: EncodedJob, values: &Values) -> Self {
         Self {
             version: job.version,
+            model_data_version: job.model_data_version,
+            required_capabilities: job.required_capabilities,
+            unique: job.unique,
+            unknown_fields: job.unknown_fields,
             id: job.id,
             job: job.job,
             display_name: None,
@@ -103,20 +128,42 @@ impl Payload {
             batch: None,
             #[cfg(feature = "opentelemetry")]
             trace: crate::foundation::telemetry::job_trace(&tracing::Span::current()),
+            #[cfg(not(feature = "opentelemetry"))]
+            trace: None,
             dispatched: job.dispatched,
         }
     }
 
+    pub(crate) fn model_data_version(&self) -> Result<u32> {
+        self.unknown_fields.check(self.version)?;
+        let version = super::wire::check_format(
+            self.version,
+            self.model_data_version,
+            self.required_capabilities.as_deref(),
+            self.unique.is_some(),
+            super::SUPPORTED_WIRE_CAPABILITIES,
+            false,
+        )?;
+        self.chain.check_wire()?;
+        Ok(version)
+    }
+
     pub(crate) fn encode(&self) -> Result<String> {
+        self.model_data_version()?;
         serde_json::to_string(self).map_err(|error| crate::error::fail(format!("a job couldn't be encoded: {error}")))
     }
 
     pub(crate) fn decode(payload: &str) -> Result<Self> {
-        serde_json::from_str(payload)
-            .map_err(|error| crate::error::fail(format!("a queued job couldn't be read: {error}")))
+        let payload: Self = serde_json::from_str(payload)
+            .map_err(|error| crate::error::fail(format!("a queued job couldn't be read: {error}")))?;
+        payload.model_data_version()?;
+        Ok(payload)
     }
 
     pub(crate) async fn attempt(&self, place: Place<'_>) -> Ran {
+        if let Err(error) = self.model_data_version() {
+            return Ran::failed(error);
+        }
         let cancelled = match self.batch {
             Some(id) => self.in_context(batch::is_cancelled(id)).await,
             None => Ok(false),
@@ -130,12 +177,10 @@ impl Payload {
     }
 
     pub async fn run(&self, place: Place<'_>) -> Ran {
-        if self.version != VERSION && self.version != 2 {
-            return Ran::failed(crate::error::fail(format!(
-                "the job `{}` was queued in payload format {}, which this application can't read",
-                self.job, self.version
-            )));
-        }
+        let model_data_version = match self.model_data_version() {
+            Ok(version) => version,
+            Err(error) => return Ran::failed(error),
+        };
 
         self.in_context(async {
             let registered = match __Registration::find(&self.job) {
@@ -146,11 +191,11 @@ impl Payload {
                 return Ran::ended(Outcome::Debounced);
             }
             let attempt = Arc::new(Attempt::new(self, registered.name(), place));
-            let handle = match panic::catch(registered.run(self.version, self.data.clone(), Arc::clone(&attempt))).await
-            {
-                Ok(handle) => handle,
-                Err(error) => return Ran::ended(unrestorable(registered, error)),
-            };
+            let handle =
+                match panic::catch(registered.run(model_data_version, self.data.clone(), Arc::clone(&attempt))).await {
+                    Ok(handle) => handle,
+                    Err(error) => return Ran::ended(unrestorable(registered, error)),
+                };
             let result = panic::catch(handle).await;
             let Effects {
                 requested,
@@ -190,6 +235,7 @@ impl Payload {
         mut changes: BatchChanges,
         context: Option<&ContextValues>,
     ) -> Result<()> {
+        self.model_data_version()?;
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
             Outcome::Skipped | Outcome::Debounced | Outcome::MissingModels => Some(Ended::Skipped),
@@ -225,6 +271,7 @@ impl Payload {
     }
 
     pub(crate) async fn run_once(&self, connection: &str, queue: &str) -> Result<()> {
+        self.model_data_version()?;
         let place = Place {
             connection,
             queue,
@@ -283,6 +330,13 @@ impl Payload {
     }
 
     pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&ContextValues>) {
+        let model_data_version = match self.model_data_version() {
+            Ok(version) => version,
+            Err(protocol) => {
+                self.report(protocol, values).await;
+                return;
+            }
+        };
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -309,11 +363,12 @@ impl Payload {
         self.in_context_with(values, async {
             let attempt = Attempt::new(self, registered.name(), place);
             // A job that couldn't be restored to run has already reported why...
-            let failed = match panic::catch(registered.failed(self.version, self.data.clone(), error, &attempt)).await {
-                Ok(failed) => panic::catch(failed).await,
-                Err(_) if is_unrestorable(error) => Ok(()),
-                Err(restoring) => Err(restoring),
-            };
+            let failed =
+                match panic::catch(registered.failed(model_data_version, self.data.clone(), error, &attempt)).await {
+                    Ok(failed) => panic::catch(failed).await,
+                    Err(_) if is_unrestorable(error) => Ok(()),
+                    Err(restoring) => Err(restoring),
+                };
             if let Err(error) = failed {
                 Context::expect("a failed job's hook").report(error);
             }
@@ -389,4 +444,119 @@ pub(crate) fn unix_now() -> i64 {
         .unwrap_or_default();
 
     i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &str = r#"{"version":1,"id":"00000000-0000-4000-8000-000000000001","job":"products.rebuild","data":{"product":{"connection":"ordinary-key-component","key":42}},"dispatched_at":0}"#;
+    const IDENTITY: &str = r#"{"version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"id":"00000000-0000-4000-8000-000000000001","job":"products.rebuild","data":{"product":{"connection":"warehouse_a","key":42}},"dispatched_at":0}"#;
+
+    fn extra(root: &str, field: &str) -> String {
+        format!("{},{field}}}", root.strip_suffix('}').unwrap())
+    }
+
+    #[test]
+    fn golden_envelopes_preserve_legacy_and_select_model_data_independently() {
+        for (golden, expected) in [(LEGACY, 1), (IDENTITY, 2)] {
+            let payload = Payload::decode(golden).unwrap();
+            assert_eq!(payload.model_data_version().unwrap(), expected);
+            assert_eq!(payload.encode().unwrap(), golden);
+        }
+        let legacy = Payload::decode(&extra(LEGACY, r#""ordinary_future_metadata":{"nested":[1,null]}"#)).unwrap();
+        assert_eq!(
+            legacy.encode().unwrap(),
+            LEGACY,
+            "V1 unknown metadata stays ignored, not re-emitted"
+        );
+        let traced = Payload::decode(&extra(IDENTITY, r#""trace":{}"#)).unwrap();
+        assert_eq!(
+            traced.model_data_version().unwrap(),
+            2,
+            "trace is known with or without telemetry"
+        );
+        // Structural markers only: identity-only readers never authenticate or execute these.
+        let ownership = r#""unique":{"store":"coordination","namespace":"test:","key":"queue:unique:v1:[\"example\",\"products.rebuild\",\"coordination\",\"tenant:7:product:42\"]","ttl_ms":60000,"owner":"00000000000000000000000000000000","coordinator":"FIXTURE_BINDING","seal":"FIXTURE_SEAL_FOR_MODEL_DATA_1"}"#;
+        let unique = r#"{"version":2,"model_data_version":1,"required_capabilities":["unique-ownership-v1"],"id":"00000000-0000-4000-8000-000000000001","job":"products.rebuild","data":{"product":42},"dispatched_at":0}"#;
+        assert!(Payload::decode(&extra(unique, ownership)).is_err());
+        let combined = IDENTITY.replace(r#"["model-data-v2"]"#, r#"["model-data-v2","unique-ownership-v1"]"#);
+        assert!(Payload::decode(&extra(&combined, &ownership.replace("MODEL_DATA_1", "MODEL_DATA_2"))).is_err());
+    }
+
+    #[test]
+    fn original_json_rejects_duplicate_or_contradictory_reserved_metadata() {
+        for field in [
+            r#""version":2"#,
+            r#""model_data_version":2"#,
+            r#""required_capabilities":["model-data-v2"]"#,
+            r#""unique":null,"unique":null"#,
+        ] {
+            assert!(Payload::decode(&extra(IDENTITY, field)).is_err(), "{field}");
+        }
+        for field in [
+            r#""model_data_version":null"#,
+            r#""model_data_version":1"#,
+            r#""required_capabilities":null"#,
+            r#""required_capabilities":[]"#,
+            r#""unique":null"#,
+        ] {
+            assert!(Payload::decode(&extra(LEGACY, field)).is_err(), "V1: {field}");
+        }
+        assert!(Payload::decode(&extra(IDENTITY, r#""future_execution":null"#)).is_err());
+        assert!(
+            Payload::decode(&IDENTITY.replace(
+                r#""model_data_version":2,"required_capabilities":["model-data-v2"],"#,
+                ""
+            ))
+            .is_err(),
+            "unreleased bare V2 is not inferred"
+        );
+    }
+
+    #[test]
+    fn batch_links_still_ignore_unrelated_legacy_metadata() {
+        let raw = r#"{"batch":{"id":"00000000-0000-4000-8000-000000000002","jobs":[],"options":{}},"ordinary_metadata":{"nested":null}}"#;
+        let link: super::super::chain::Link = serde_json::from_str(raw).unwrap();
+        assert!(matches!(link, super::super::chain::Link::Batch { .. }));
+        assert_eq!(
+            serde_json::to_value(link).unwrap(),
+            serde_json::json!({
+                "batch":{"id":"00000000-0000-4000-8000-000000000002","jobs":[],"options":{}}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_execution_and_callback_entrypoints_cannot_bypass_admission() {
+        let invalid = extra(
+            IDENTITY,
+            r#""unique":null,"batch":"00000000-0000-4000-8000-000000000002""#,
+        );
+        let payload: Payload = serde_json::from_str(&invalid).unwrap();
+        let place = Place {
+            connection: "not-opened",
+            queue: "test",
+            number: 1,
+        };
+        assert!(matches!(
+            payload.attempt(place).await.outcome,
+            Outcome::Failed { retry: false, .. }
+        ));
+        assert!(matches!(
+            payload.run(place).await.outcome,
+            Outcome::Failed { retry: false, .. }
+        ));
+        assert!(payload.run_once("not-opened", "test").await.is_err());
+        let callback: super::super::callback::EncodedCallback = serde_json::from_str(r#"{"version":2,"model_data_version":2,"required_capabilities":["model-data-v2"],"callback":"not-looked-up","data":{},"unique":null}"#).unwrap();
+        let error = crate::error::fail("callback fixture");
+        let rejected = callback
+            .run(super::super::callback::Point::Catch(None, &error))
+            .await
+            .unwrap_err();
+        assert!(
+            rejected.to_string().contains("queued wire"),
+            "guard precedes registry lookup"
+        );
+    }
 }
