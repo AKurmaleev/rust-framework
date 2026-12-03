@@ -232,16 +232,32 @@ fn read_env_file(path: &Path, example: &Path) -> std::io::Result<String> {
 }
 
 /// Write the file beside `.env` and move it into place, so a full disk or a crash never leaves
-/// half a file. The new file keeps the old one's permissions.
+/// half a file. The new file keeps the old one's permissions, or is readable by its owner only
+/// when there's no old one.
 fn write_env_file(path: &Path, contents: &str) -> std::io::Result<()> {
     // Writing through a symlink keeps a shared `.env` shared...
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let temporary = path.with_file_name(format!(".env.{}.tmp", std::process::id()));
+    let original = std::fs::metadata(&path).ok().map(|metadata| metadata.permissions());
 
+    let mut options = std::fs::OpenOptions::new();
+    // A new file, so a symlink or file already at the temporary path is never written through...
+    options.write(true).create_new(true);
+    // Owner-only from the start, so the key is never readable by others while it's written...
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = match options.open(&temporary) {
+        // Left by a crashed run, or planted: removing it unlinks a symlink without following it...
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&temporary)?;
+            options.open(&temporary)?
+        }
+        file => file?,
+    };
     let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
-        if let Ok(original) = std::fs::metadata(&path) {
-            file.set_permissions(original.permissions())?;
+        if let Some(original) = original {
+            file.set_permissions(original)?;
         }
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
@@ -432,6 +448,23 @@ mod tests {
 
         assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&shared).unwrap(), "APP_KEY=base64:new\n");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_files_never_write_through_a_symlink_at_the_temporary_path() {
+        let directory = directory("planted");
+        let path = directory.join(".env");
+        let target = directory.join("elsewhere");
+        std::fs::write(&path, "APP_KEY=\n").unwrap();
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, directory.join(format!(".env.{}.tmp", std::process::id()))).unwrap();
+
+        write_env_file(&path, "APP_KEY=base64:new\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "APP_KEY=base64:new\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         let _ = std::fs::remove_dir_all(directory);
     }
 
