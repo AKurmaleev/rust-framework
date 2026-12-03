@@ -464,10 +464,9 @@ impl<C: Callback> TestCallback<C> {
         let failed = batch.failed.unwrap_or(u64::from(matches!(method, Method::Catch(_))));
         let pending = batch.pending.unwrap_or(failed);
         let total = batch.total.unwrap_or(1).max(pending).max(failed);
-        let callback = EncodedCallback::new(callback)?;
-
         application
             .scope(async move || {
+                let callback = EncodedCallback::new(callback)?;
                 let now = jiff::Timestamp::try_from(crate::clock::system_now()).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
                 let batch = Batch::new(
                     BatchId::generate(),

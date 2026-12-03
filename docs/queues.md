@@ -373,7 +373,7 @@ Each job executes in a fresh [application context](context.md), so helpers like 
 <a name="models-in-jobs"></a>
 ### Models in jobs
 
-Instead of storing an ID and loading the record yourself, a job may store models directly as fields. When dispatched, Laravel serializes only each model's primary key. Before `handle` runs, the worker reloads the model from the database so your job always works with fresh data:
+Instead of storing an ID and loading the record yourself, a job may store models directly as fields. By default, Laravel serializes only each model's primary key. You can also opt into retaining the model's actual database connection, as described below. Before `handle` runs, the worker reloads the model from the database so your job always works with fresh data:
 
 ```rust
 // src/jobs/process_podcast.rs
@@ -412,6 +412,34 @@ impl ChargeInvoice {
 ```
 
 Even when using `fail_when_missing_models`, the failed job's `failed` hook does not run, since the worker can't load the job's models to pass to it.
+
+#### Retaining and authorizing model connections
+
+Queue writers default to the legacy key-only format, so existing workers and retained jobs stay readable. Legacy restoration uses the model's declared connection, or the current default when no connection is declared, and emits a `laravel::queue` warning that the model identity was not retained. It cannot recover the original connection from a key.
+
+After upgrading every consumer, enable retained references in your application's trusted configuration:
+
+```rust
+use laravel::config::queue::ModelReferenceFormat;
+
+// Inside Application::configure().with_config(...):
+config.queue.model_references.format = ModelReferenceFormat::ConnectionV2;
+config.queue.model_references.allowed_connections = vec!["warehouse_a".into(), "warehouse_b".into()];
+```
+
+Build jobs, chain members and callbacks inside the application's request/command context or `Application::scope` when opting into version 2. Eager builders prepared without an active application keep legacy encoding, since no application's writer policy is available then; the saved version remains unchanged when they are later dispatched. Test job/callback helpers encode inside their application's scope. Fake assertions use the captured dispatch policy even outside that scope and do not simulate database availability.
+
+The equivalent environment settings are `QUEUE_MODEL_REFERENCE_FORMAT=connection-v2` and the comma-separated `QUEUE_MODEL_REFERENCE_CONNECTIONS=warehouse_a,warehouse_b`. The format defaults to `legacy`; the allowlist defaults to empty, denying all retained connections. Merely registering a database connection does not authorize its use in a queued model reference. Supply this policy from trusted application configuration, never from payload fields or propagated context. It authorizes connections, not individual rows or tenants.
+
+In version 2, a model field stores `{"connection":"warehouse_a","key":42}`. The connection is taken from the loaded instance first, then its declaration, otherwise the resolved default **at enqueue time**. A DSN is never retained. A model actually loaded from A therefore reloads A's current writer row even if its declaration and application default select B. Restoration finishes before middleware is selected or the handler runs; it does not preserve a historical snapshot or relationships.
+
+The outer job payload explicitly selects version 1 or 2. Independently saved chain members and callbacks also retain a version (an absent member version means legacy). Decoding never guesses from key contents: an object-shaped key containing `connection` and `key` is still an ordinary key in version 1, and is nested inside the `key` member of a version 2 reference. Unit, tuple and ordinary Serde field representations are unchanged. Unknown versions and malformed retained references fail rather than switching decoders.
+
+All special model, `Option<Model>` and `Vec<Model>` references in **one restoring value** are decoded, checked for same-type connection consistency, authorized and resolved before any model restoration SQL. This does not prohibit the queue's reservation/settlement SQL. Mixed connections for the same model type are rejected across different fields and inside vectors, even when both names are allowed; different model types may use different authorized connections. Connection partitioning, nested ordinary-Serde models, arbitrary JSON IDs and chain-wide authorization are not supported by this preflight.
+
+Unknown, forbidden or unavailable retained connections fail without retrying on the declared/default database. Names must contain 1..255 UTF-8 bytes without control characters. One version 2 value may contain at most 10,000 model references, including duplicate vector entries. Each field's reference cardinality is admitted against the remaining value-wide budget before its references are decoded; an oversized vector therefore reports the budget error before errors in its entries. These are not a universal payload-size limit. Missing required or `Some(model)` rows retain their existing deletion/failure behavior. Null/absent optional fields remain `None`; vectors omit missing rows and preserve surviving order and duplicates. Queue fakes, failure-hook reloads, queued model events and callbacks share this format and policy.
+
+**Rollout:** deploy compatible readers first, keeping writers in `legacy` mode. Drain or isolate incompatible old workers before opting into version 2, including workers that may execute retained callbacks. New workers continue reading old payloads independently of the writer setting. Rollback binaries must keep version 2 readers until delayed, chained, batched and failed work using that format has been drained or explicitly migrated. Never relabel version 2 data as version 1. Manual `Queueable` implementations remain legacy-only unless they explicitly support the versioned restoration method; use the derive for automatic model fields.
 
 <a name="job-names"></a>
 ### Job names

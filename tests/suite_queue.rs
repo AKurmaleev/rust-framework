@@ -19,6 +19,8 @@ mod queue_drivers;
 mod queue_listeners;
 mod queue_middleware;
 #[cfg(feature = "database-sqlite")]
+mod queue_model_identity;
+#[cfg(feature = "database-sqlite")]
 mod queue_models;
 #[cfg(feature = "redis")]
 mod queue_redis;

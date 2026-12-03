@@ -88,6 +88,32 @@
 //! while every queue is paused. A worker started with `--stop-when-empty` stops when all of its
 //! queues are paused.
 
+//! # Model connection identity
+//!
+//! Writers remain key-only until you explicitly enable retained connections after upgrading
+//! every reader. Configure allowed names from trusted application settings, not job metadata:
+//!
+//! ```
+//! use laravel::config::queue::ModelReferenceFormat;
+//! use laravel::config::Env;
+//!
+//! let app = laravel::Application::configure()
+//!     .replace_env(Env::default())
+//!     .with_config(|config, _| {
+//!         config.queue.model_references.format = ModelReferenceFormat::ConnectionV2;
+//!         config.queue.model_references.allowed_connections = vec!["warehouse".into()];
+//!     })
+//!     .create();
+//!
+//! assert_eq!(app.config().queue.model_references.allowed_connections, ["warehouse"]);
+//! ```
+//!
+//! Model, Option and Vec special fields retain the instance's resolved database name and reload
+//! current writer state. All special references in one restoring value are checked before any
+//! model SQL; the same model type cannot mix connections. Configured names are not permissions.
+//! Legacy payloads remain readable with a warning; keep version 2 readers during rollback.
+//! This is not a historical snapshot, nested-Serde or chain-wide authorization guarantee.
+
 pub(crate) use laravel_queue::queue::*;
 #[doc(hidden)]
 pub use laravel_queue::queue::{__CallbackRegistration, __Registration, __queueable};

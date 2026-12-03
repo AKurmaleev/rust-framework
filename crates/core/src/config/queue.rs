@@ -53,6 +53,8 @@ pub struct Queue {
     pub failed: FailedJobs,
     /// Where batches keep their job counts and the outcome of each of their jobs.
     pub batches: DatabaseBatches,
+    /// How model references are written and which retained connections may be restored.
+    pub model_references: ModelReferences,
 }
 
 impl Default for Queue {
@@ -62,6 +64,7 @@ impl Default for Queue {
             connections: BTreeMap::new(),
             failed: FailedJobs::default(),
             batches: DatabaseBatches::new(),
+            model_references: ModelReferences::default(),
         };
         queue
             .add_connection("database", DatabaseQueue::new())
@@ -93,6 +96,18 @@ impl Queue {
             queue.add_connection("cloud", cloud);
         }
         queue.failed = DatabaseFailedJobs::from_env(env).into();
+        queue.model_references.format = env.get("QUEUE_MODEL_REFERENCE_FORMAT").unwrap_or_default();
+        queue.model_references.allowed_connections = env
+            .get::<String>("QUEUE_MODEL_REFERENCE_CONNECTIONS")
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         queue
     }
@@ -111,6 +126,60 @@ impl Queue {
 
         self
     }
+}
+
+/// The model-reference format written by newly dispatched jobs and callbacks.
+///
+/// Upgrade every reader before enabling `ConnectionV2`. Retained payloads select their own
+/// decoder; changing this setting does not reinterpret existing work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModelReferenceFormat {
+    /// Compatible key-only references. The loaded connection is not retained.
+    #[default]
+    Legacy,
+    /// Explicit connection and key references, in version 2 payloads.
+    ConnectionV2,
+}
+
+impl FromStr for ModelReferenceFormat {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "legacy" => Ok(Self::Legacy),
+            "connection-v2" => Ok(Self::ConnectionV2),
+            _ => Err("expected legacy or connection-v2".into()),
+        }
+    }
+}
+
+/// Trusted application policy for queued model references.
+///
+/// Configured database names alone grant no permission. Every retained connection must be
+/// explicitly allowed here before any model restoration query runs. This is connection
+/// authorization, not per-row or tenant authorization. Legacy keys retain declared/default
+/// lookup behavior and emit a diagnostic because their origin is unknown.
+///
+/// ```
+/// use laravel::config::queue::ModelReferenceFormat;
+/// use laravel::config::Env;
+///
+/// let app = laravel::Application::configure()
+///     .replace_env(Env::default())
+///     .with_config(|config, _| {
+///         config.queue.model_references.format = ModelReferenceFormat::ConnectionV2;
+///         config.queue.model_references.allowed_connections = vec!["warehouse".into()];
+///     })
+///     .create();
+///
+/// assert_eq!(app.config().queue.model_references.allowed_connections, ["warehouse"]);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelReferences {
+    /// Writer mode; defaults to legacy for reader-first deployments.
+    pub format: ModelReferenceFormat,
+    /// Named database connections permitted in retained references. Empty denies all.
+    pub allowed_connections: Vec<String>,
 }
 
 /// Where a named connection keeps its jobs.

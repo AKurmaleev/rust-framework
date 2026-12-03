@@ -40,6 +40,20 @@ pub trait Queueable: Send + Sync + Sized + 'static {
     /// Decode the value from its payload, reading each model's row from the database.
     #[doc(hidden)]
     fn __restore(stored: Value) -> impl Future<Output = Result<Self>> + Send;
+
+    /// Decode an explicitly versioned value. Manual implementations remain legacy-only unless
+    /// they implement this method; generated implementations support both formats.
+    #[doc(hidden)]
+    fn __restore_versioned(stored: Value, version: u32) -> impl Future<Output = Result<Self>> + Send {
+        async move {
+            if version != 1 {
+                return Err(__undecodable(
+                    "this Queueable implementation only supports legacy payloads",
+                ));
+            }
+            Self::__restore(stored).await
+        }
+    }
 }
 
 /// How a derived `Queueable` decodes its fields: each takes its stored value, and model fields
@@ -54,7 +68,11 @@ pub type Collect<T> = fn(Value, &mut ModelRows) -> Result<Pending<T>>;
 /// Fails when a field doesn't decode.
 #[doc(hidden)]
 pub fn __assemble<T>(stored: Value, collect: Collect<T>, rows: &ModelRows) -> Result<T> {
-    Ok(collect(stored, &mut ModelRows::new())?.finish(rows))
+    let mut decoded = ModelRows::with_version(rows.version);
+    decoded.policy = rows.policy.clone();
+    let pending = collect(stored, &mut decoded)?;
+    decoded.validate()?;
+    Ok(pending.finish(rows))
 }
 
 /// A derived `__restore`: decode the fields, read every model in one query per type, then
@@ -66,7 +84,14 @@ pub fn __assemble<T>(stored: Value, collect: Collect<T>, rows: &ModelRows) -> Re
 /// fails.
 #[doc(hidden)]
 pub async fn __restore<T>(stored: Value, collect: Collect<T>) -> Result<T> {
-    let mut rows = ModelRows::new();
+    __restore_versioned(stored, collect, 1).await
+}
+
+/// Restore a value using the format selected by its retained envelope.
+#[doc(hidden)]
+pub async fn __restore_versioned<T>(stored: Value, collect: Collect<T>, version: u32) -> Result<T> {
+    check_version(version)?;
+    let mut rows = ModelRows::with_version(version);
     let pending = collect(stored, &mut rows)?;
     rows.load().await?;
 
@@ -95,6 +120,11 @@ macro_rules! __serde_queueable {
 
             async fn __restore(stored: ::serde_json::Value) -> $crate::Result<Self> {
                 ::serde_json::from_value(stored).map_err($crate::queue::__queueable::__undecodable)
+            }
+
+            async fn __restore_versioned(stored: ::serde_json::Value, version: u32) -> $crate::Result<Self> {
+                $crate::queue::__queueable::check_version(version)?;
+                Self::__restore(stored).await
             }
         }
     };
@@ -132,6 +162,33 @@ pub use crate::__serde_queueable as serde_queueable;
 /// `{"user": 42, "note": "Hi"}`. The queue stores every other field as JSON through the field's
 /// `Serialize` and `Deserialize` implementations, including a model nested inside another field's
 /// type.
+///
+/// # Retained connections
+///
+/// Writers default to legacy key-only references. To retain the connection the model was actually
+/// read from, enable [`ModelReferenceFormat::ConnectionV2`](crate::config::queue::ModelReferenceFormat::ConnectionV2)
+/// in `config.queue.model_references.format` and explicitly allow the trusted database names in
+/// `config.queue.model_references.allowed_connections`. Upgrade all readers before enabling it.
+/// The reader selects the decoder from the retained version, not the shape of a key or the current
+/// writer setting. A legacy object-shaped key therefore cannot be mistaken for a new reference.
+///
+/// The worker validates every special model/Option/Vec reference in the restoring value before
+/// any model SQL. Same-type mixed connections reject across all fields, including fake dispatch;
+/// distinct model types may use different authorized connections. Unknown, forbidden, malformed
+/// and unavailable retained connections never fall back to the default. Connection authorization
+/// is not row or tenant authorization. Models nested inside ordinary Serde fields are excluded.
+/// Retained connection names are 1..255 UTF-8 bytes without control characters, and a version 2
+/// value may reference at most 10,000 models, counting duplicates. A field's cardinality is
+/// admitted against the remaining value-wide budget before decoding its references, so an
+/// oversized vector reports the budget error before malformed entries. These are reference
+/// limits, not a total payload byte limit.
+///
+/// Legacy payloads retain declared/default lookup behavior and emit an identity-not-retained
+/// warning. Failed hooks, queued model listeners, callbacks and fake assembly use the same
+/// selected format; each independently retained chain/callback value keeps its own version.
+/// A rollback must keep readers for version 2 payloads until all retained work is drained.
+/// Manual `Queueable` implementations remain legacy-only unless they implement the hidden
+/// versioned method; prefer the derive for automatic model references.
 ///
 /// Before the job runs, the worker reads the rows from the database's writer connection, with one
 /// query per model type and without relationships. A `Vec` field leaves out the models whose rows
@@ -461,8 +518,11 @@ impl<T: Serialize + DeserializeOwned> SerdeField<T> for &Field<T> {
 /// the keys its fields decode, with one query per type. A dispatch fills them from the models it
 /// stores, for a queue fake to read back.
 #[doc(hidden)]
-#[derive(Default)]
 pub struct ModelRows {
+    version: u32,
+    policy: crate::config::queue::ModelReferences,
+    #[cfg(feature = "database")]
+    references: usize,
     groups: Vec<Box<dyn Group>>,
     #[cfg_attr(not(feature = "database"), expect(dead_code, reason = "only models restore rows"))]
     index: HashMap<TypeId, usize>,
@@ -474,7 +534,81 @@ impl fmt::Debug for ModelRows {
     }
 }
 
+pub(crate) const fn legacy_version() -> u32 {
+    1
+}
+pub(crate) fn is_legacy(version: &u32) -> bool {
+    *version == 1
+}
+
+/// Reject unsupported retained formats before collecting model references.
+#[doc(hidden)]
+pub fn check_version(version: u32) -> Result<()> {
+    match version {
+        1 | 2 => Ok(()),
+        _ => Err(__undecodable(format!("unsupported queued value format {version}"))),
+    }
+}
+
+impl Default for ModelRows {
+    fn default() -> Self {
+        Self::with_version(1)
+    }
+}
+
 impl ModelRows {
+    pub(crate) fn with_version(version: u32) -> Self {
+        Self {
+            version,
+            policy: crate::context::Context::current()
+                .map(|_| crate::config().queue.model_references.clone())
+                .unwrap_or_default(),
+            #[cfg(feature = "database")]
+            references: 0,
+            groups: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn for_dispatch() -> Self {
+        use crate::config::queue::ModelReferenceFormat;
+        // Eager chain builders may be prepared before an application is entered. They keep
+        // the legacy format; an application's opt-in applies only when encoding in its scope.
+        let format = crate::context::Context::current()
+            .map(|_| crate::config().queue.model_references.format)
+            .unwrap_or_default();
+        let version = match format {
+            ModelReferenceFormat::Legacy => 1,
+            ModelReferenceFormat::ConnectionV2 => 2,
+        };
+        Self::with_version(version)
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) fn reference(&mut self) -> Result<()> {
+        self.admit_references(1)
+    }
+
+    #[cfg(feature = "database")]
+    pub(crate) fn admit_references(&mut self, count: usize) -> Result<()> {
+        if count > 10_000 - self.references {
+            return Err(__undecodable("a queued value may reference at most 10000 models"));
+        }
+        self.references += count;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        for group in &self.groups {
+            group.validate(&self.policy)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -488,6 +622,10 @@ impl ModelRows {
     /// first model type with missing rows in field order, or when a query fails. A row only `Vec`
     /// fields wanted may be gone.
     pub async fn load(&mut self) -> Result<()> {
+        self.validate()?;
+        for group in &self.groups {
+            group.resolve()?;
+        }
         for group in &mut self.groups {
             group.load().await?;
         }
@@ -522,6 +660,8 @@ impl ModelRows {
 
 /// The keys of one model type that a restore needs, and the rows it read.
 pub(crate) trait Group: Any + Send + Sync {
+    fn validate(&self, policy: &crate::config::queue::ModelReferences) -> Result<()>;
+    fn resolve(&self) -> Result<()>;
     fn load(&mut self) -> BoxFuture<'_, Result<()>>;
 }
 

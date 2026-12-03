@@ -88,7 +88,7 @@ pub struct Place<'a> {
 impl Payload {
     pub fn new(job: EncodedJob, values: &Values) -> Self {
         Self {
-            version: VERSION,
+            version: job.version,
             id: job.id,
             job: job.job,
             display_name: None,
@@ -130,7 +130,7 @@ impl Payload {
     }
 
     pub async fn run(&self, place: Place<'_>) -> Ran {
-        if self.version != VERSION {
+        if self.version != VERSION && self.version != 2 {
             return Ran::failed(crate::error::fail(format!(
                 "the job `{}` was queued in payload format {}, which this application can't read",
                 self.job, self.version
@@ -146,7 +146,8 @@ impl Payload {
                 return Ran::ended(Outcome::Debounced);
             }
             let attempt = Arc::new(Attempt::new(self, registered.name(), place));
-            let handle = match panic::catch(registered.run(self.data.clone(), Arc::clone(&attempt))).await {
+            let handle = match panic::catch(registered.run(self.version, self.data.clone(), Arc::clone(&attempt))).await
+            {
                 Ok(handle) => handle,
                 Err(error) => return Ran::ended(unrestorable(registered, error)),
             };
@@ -308,7 +309,7 @@ impl Payload {
         self.in_context_with(values, async {
             let attempt = Attempt::new(self, registered.name(), place);
             // A job that couldn't be restored to run has already reported why...
-            let failed = match panic::catch(registered.failed(self.data.clone(), error, &attempt)).await {
+            let failed = match panic::catch(registered.failed(self.version, self.data.clone(), error, &attempt)).await {
                 Ok(failed) => panic::catch(failed).await,
                 Err(_) if is_unrestorable(error) => Ok(()),
                 Err(restoring) => Err(restoring),

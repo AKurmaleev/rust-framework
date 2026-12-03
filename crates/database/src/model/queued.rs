@@ -37,6 +37,22 @@ pub trait __Models: Sized + Sealed + 'static {
     /// Returns the error from `key` when `key` fails for one of the models.
     fn store(&self, key: impl FnMut(&Self::Model) -> Result<serde_json::Value>) -> Result<serde_json::Value>;
 
+    /// Counts reference positions before decoding their contents. An invalid vector shape has
+    /// no positions; `decode` still rejects it. A model key's JSON shape never changes its count.
+    fn reference_count(stored: &serde_json::Value) -> usize;
+
+    /// Decode this shape after mapping each stored reference into its original key.
+    /// The queue chooses the format explicitly, never by inspecting an object-shaped key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored shape or a mapped key cannot be decoded, or when
+    /// `key` rejects a stored reference.
+    fn decode(
+        stored: serde_json::Value,
+        key: impl FnMut(serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<Self::Keys>;
+
     /// Returns the keys whose rows the queue reads to restore the field.
     fn keys(keys: &Self::Keys) -> Vec<<Self::Model as Model>::Key>;
 
@@ -72,6 +88,17 @@ impl<M: Model> __Models for M {
         key(self)
     }
 
+    fn reference_count(_: &serde_json::Value) -> usize {
+        1
+    }
+
+    fn decode(
+        stored: serde_json::Value,
+        mut key: impl FnMut(serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<Self::Keys> {
+        Ok(serde_json::from_value(key(stored)?)?)
+    }
+
     fn keys(key: &M::Key) -> Vec<M::Key> {
         vec![key.clone()]
     }
@@ -94,6 +121,20 @@ impl<M: Model> __Models for Option<M> {
 
     fn store(&self, mut key: impl FnMut(&M) -> Result<serde_json::Value>) -> Result<serde_json::Value> {
         self.as_ref().map_or(Ok(serde_json::Value::Null), &mut key)
+    }
+
+    fn reference_count(stored: &serde_json::Value) -> usize {
+        usize::from(!stored.is_null())
+    }
+
+    fn decode(
+        stored: serde_json::Value,
+        mut key: impl FnMut(serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<Self::Keys> {
+        match stored {
+            serde_json::Value::Null => Ok(None),
+            stored => Ok(Some(serde_json::from_value(key(stored)?)?)),
+        }
     }
 
     fn keys(key: &Option<M::Key>) -> Vec<M::Key> {
@@ -121,6 +162,19 @@ impl<M: Model> __Models for Vec<M> {
             .map(key)
             .collect::<Result<_>>()
             .map(serde_json::Value::Array)
+    }
+
+    fn reference_count(stored: &serde_json::Value) -> usize {
+        stored.as_array().map_or(0, Vec::len)
+    }
+
+    fn decode(
+        stored: serde_json::Value,
+        key: impl FnMut(serde_json::Value) -> Result<serde_json::Value>,
+    ) -> Result<Self::Keys> {
+        let values: Vec<serde_json::Value> = serde_json::from_value(stored)?;
+        let keys: Vec<serde_json::Value> = values.into_iter().map(key).collect::<Result<_>>()?;
+        Ok(serde_json::from_value(serde_json::Value::Array(keys))?)
     }
 
     fn keys(keys: &Vec<M::Key>) -> Vec<M::Key> {

@@ -26,6 +26,11 @@ use crate::{Error, Result};
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EncodedJob {
+    #[serde(
+        default = "super::queueable::legacy_version",
+        skip_serializing_if = "super::queueable::is_legacy"
+    )]
+    pub(crate) version: u32,
     pub(crate) id: JobId,
     pub(crate) job: String,
     pub(crate) data: Value,
@@ -56,10 +61,11 @@ impl EncodedJob {
     /// Fails when encoding the job fails.
     pub fn from_ref<J: Job>(job: &J) -> Result<Self> {
         let debounce_id = J::options().debounce_for.map(|_| job.debounce_id());
-        let mut rows = ModelRows::new();
+        let mut rows = ModelRows::for_dispatch();
         let data = super::queueable::store("job", J::NAME, job, &mut rows)?;
 
         Ok(Self {
+            version: rows.version(),
             id: JobId::generate(),
             job: J::NAME.to_owned(),
             data,

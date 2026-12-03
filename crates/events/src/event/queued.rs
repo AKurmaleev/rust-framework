@@ -172,6 +172,10 @@ impl<L: QueuedListener> Queueable for Queued<L> {
     async fn __restore(stored: Value) -> Result<Self> {
         L::Event::__restore(stored).await.map(Self::new)
     }
+
+    async fn __restore_versioned(stored: Value, version: u32) -> Result<Self> {
+        L::Event::__restore_versioned(stored, version).await.map(Self::new)
+    }
 }
 
 impl<L: QueuedListener> Job for Queued<L> {

@@ -229,6 +229,10 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 async fn __restore(__laravel_stored: #queueable::Value) -> ::laravel::Result<Self> {
                     #queueable::__restore(__laravel_stored, __laravel_collect).await
                 }
+
+                async fn __restore_versioned(__laravel_stored: #queueable::Value, version: u32) -> ::laravel::Result<Self> {
+                    #queueable::__restore_versioned(__laravel_stored, __laravel_collect, version).await
+                }
             }
         };
     })
