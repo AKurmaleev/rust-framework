@@ -74,7 +74,17 @@ impl PgConn {
     ) -> Result<Self, DatabaseError> {
         let mut config = tokio_postgres::Config::new();
         if let Some(socket) = &options.socket {
+            // tokio-postgres only connects through a socket path on Unix.
+            #[cfg(unix)]
             config.host_path(socket);
+            #[cfg(not(unix))]
+            return Err(DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "PostgreSQL can't connect through the Unix socket {} on this platform",
+                    socket.display()
+                ),
+            )));
         } else {
             config.host(&options.host);
         }
