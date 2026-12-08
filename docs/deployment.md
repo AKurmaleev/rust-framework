@@ -102,7 +102,7 @@ Most production servers sit behind a load balancer that handles HTTPS. Tell Lara
 })
 ```
 
-Not sure what to put in that list? The [trusting proxies](middleware.md#trusting-proxies) section of the middleware guide helps you find your load balancer's addresses, and explains when it's safe to trust every proxy instead.
+Not sure what to put in that list? The [trusting proxies](middleware.md#trusting-proxies) section of the middleware guide helps you find your load balancer's addresses, and explains when trusting whichever proxy calls your application with `"*"` is enough instead.
 
 <a name="health-checks"></a>
 ### Health checks
@@ -121,6 +121,14 @@ SERVER_MAX_CONNECTIONS=2048
 ```
 
 Lower the limit on memory-constrained servers, such as a 512 MB container, or raise it if your application holds thousands of long-lived connections open at once. You may also set `SERVER_MAX_CONNECTIONS=0` to disable the limit.
+
+Laravel also closes connections that remain idle without sending a request for 75 seconds, without affecting active requests, [event streams](responses.md#event-streams), or upgraded connections. You may adjust this timeout in seconds with `SERVER_IDLE_TIMEOUT`, or set it to `0` to disable it:
+
+```ini
+SERVER_IDLE_TIMEOUT=75
+```
+
+If a reverse proxy or load balancer sits in front of your server, keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout so the proxy does not reuse a closing connection.
 
 <a name="running-migrations"></a>
 ## Running migrations
