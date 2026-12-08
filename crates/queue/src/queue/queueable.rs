@@ -42,7 +42,9 @@ pub trait Queueable: Send + Sync + Sized + 'static {
     fn __restore(stored: Value) -> impl Future<Output = Result<Self>> + Send;
 
     /// Restore the explicitly selected model-data format, never the transport envelope version.
-    /// This reader implements legacy model keys only; identity-aware readers supply format 2.
+    /// Model data 1 uses the upstream `QueuedKey` decoder, including retained non-default
+    /// connections and connection-partitioned restoration. It does not implement the separate
+    /// stricter model-data-2 capability.
     #[doc(hidden)]
     fn __restore_versioned(stored: Value, model_data_version: u32) -> impl Future<Output = Result<Self>> + Send {
         async move {
@@ -206,6 +208,11 @@ pub struct MissingModels {
 }
 
 impl MissingModels {
+    #[cfg_attr(not(feature = "database"), expect(dead_code, reason = "only models restore rows"))]
+    pub(crate) const fn new(model: &'static str, keys: Vec<String>) -> Self {
+        Self { model, keys }
+    }
+
     /// The missing model's name, such as `User`.
     #[must_use]
     pub const fn model(&self) -> &'static str {
@@ -465,7 +472,7 @@ impl<T: Serialize + DeserializeOwned> SerdeField<T> for &Field<T> {
             None => serde_json::from_value(Value::Null).map_err(|_| __undecodable(format!("missing field `{name}`"))),
         };
 
-        value.map(|value| Pending(PendingValue::Ready(value)))
+        value.map(Pending::ready)
     }
 }
 
@@ -535,13 +542,6 @@ impl ModelRows {
 /// The keys of one model type that a restore needs, and the rows it read.
 pub(crate) trait Group: Any + Send + Sync {
     fn load(&mut self) -> BoxFuture<'_, Result<()>>;
-}
-
-impl MissingModels {
-    #[cfg_attr(not(feature = "database"), expect(dead_code, reason = "only models restore rows"))]
-    pub(crate) const fn new(model: &'static str, keys: Vec<String>) -> Self {
-        Self { model, keys }
-    }
 }
 
 /// The error restoring the value of the job, listener or callback named `name` failed with:

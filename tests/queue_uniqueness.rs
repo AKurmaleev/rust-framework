@@ -82,6 +82,32 @@ impl ModelUnique {
 }
 
 #[derive(Queueable)]
+struct RetainedConnectionUnique {
+    primary: UniqueModel,
+    tenant: Option<UniqueModel>,
+    models: Vec<UniqueModel>,
+}
+#[job(name = "uniqueness.retained-connections", unique_for = 30.minutes(), unique_via = "queue_coordination")]
+impl RetainedConnectionUnique {
+    fn unique_id(&self) -> String {
+        "retained-connections".into()
+    }
+    async fn handle(self, calls: laravel::container::Inject<Calls>) -> laravel::Result<()> {
+        let names: Vec<_> = self.models.iter().map(|model| model.name.as_str()).collect();
+        if self.primary.name != "primary-current"
+            || self.tenant.as_ref().map(|model| model.name.as_str()) != Some("tenant-current")
+            || names != ["tenant-current", "primary-current", "tenant-current"]
+        {
+            return Err(
+                std::io::Error::other("queued model connection partition or current-state restoration lost").into(),
+            );
+        }
+        calls.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
 struct ComposeUnique;
 #[job(name = "uniqueness.compose")]
 impl ComposeUnique {
@@ -885,6 +911,86 @@ async fn native_terminal_success_releases_the_admission_owner() -> laravel::Resu
         fresh.is_ok(),
         "terminal settlement must release ownership, got {fresh:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to disposable Redis"]
+async fn unique_envelope_preserves_upstream_model_connections_and_partitioning() -> laravel::Result<()> {
+    let fixture = Fixture::configured(|config| {
+        let mut tenant = ConnectionConfig::new("sqlite::memory:");
+        tenant.max_connections = 1;
+        config.database.connections.insert("tenant".into(), tenant);
+    })
+    .await?;
+    let result = fixture
+        .app
+        .scope(async || {
+            for name in ["primary", "tenant"] {
+                let connection = laravel::db::connection(name)?;
+                connection
+                    .query("CREATE TABLE uniqueness_models (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+                    .statement()
+                    .await?;
+                connection
+                    .query("INSERT INTO uniqueness_models (id, name) VALUES (1, 'before-dispatch')")
+                    .statement()
+                    .await?;
+            }
+            let primary = UniqueModel::query().find_or_fail(1).await?;
+            let tenant = UniqueModel::query().connection("tenant").find_or_fail(1).await?;
+            RetainedConnectionUnique {
+                primary: primary.clone(),
+                tenant: Some(tenant.clone()),
+                models: vec![tenant.clone(), primary, tenant],
+            }
+            .dispatch()
+            .await?;
+            let stored: Vec<StoredPayload> = laravel::db::default_connection()?
+                .query("SELECT payload FROM jobs")
+                .select_as()
+                .await?;
+            let payload: serde_json::Value = serde_json::from_str(&stored[0].payload)?;
+            assert_eq!(payload["version"], 2);
+            assert_eq!(payload["model_data_version"], 1);
+            assert_eq!(
+                payload["required_capabilities"],
+                serde_json::json!(["unique-ownership-v1"])
+            );
+            assert_eq!(
+                payload["data"],
+                serde_json::json!({
+                    "primary": 1,
+                    "tenant": {"key": 1, "connection": "tenant"},
+                    "models": [{"key": 1, "connection": "tenant"}, 1, {"key": 1, "connection": "tenant"}],
+                })
+            );
+            laravel::db::connection("primary")?
+                .query("UPDATE uniqueness_models SET name = 'primary-current'")
+                .statement()
+                .await?;
+            laravel::db::connection("tenant")?
+                .query("UPDATE uniqueness_models SET name = 'tenant-current'")
+                .statement()
+                .await?;
+            let worker = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                fixture.app.command("queue:work --max-jobs=1 --stop-when-empty"),
+            )
+            .await?;
+            let calls = fixture.app.resolve::<Calls>().await.0.load(Ordering::SeqCst);
+            let queued = laravel::db::table("jobs").count().await?;
+            let failed = laravel::db::table("failed_jobs").count().await?;
+            Ok::<_, laravel::Error>((worker, calls, queued, failed))
+        })
+        .await;
+    let (worker, calls, queued, failed) = checked(result, fixture.cleanup().await)?;
+    worker.assert_successful();
+    assert_eq!(
+        calls, 1,
+        "same keys on different connections must restore distinct current rows"
+    );
+    assert_eq!((queued, failed), (0, 0));
     Ok(())
 }
 
@@ -2551,18 +2657,21 @@ async fn stalled_failed_record_is_bounded_and_later_owner_cleanup_still_runs() -
                 .query(crate::support::queue::create_failed_table(recording.driver()))
                 .statement()
                 .await?;
-            let pool = recording.typed::<sqlx::Sqlite>()?.native_pool().await?;
-            let held = pool.acquire().await?;
-            FinalizationProbe.dispatch().await?;
-            let completion = tokio::time::timeout(
-                std::time::Duration::from_secs(7),
-                fixture.app.command("queue:work --max-jobs=1 --stop-when-empty"),
-            )
+            // Hold the sole writer without entering its scope, so the worker must lease another.
+            let held = recording.begin().await?;
+            let run = async {
+                FinalizationProbe.dispatch().await?;
+                let completion = tokio::time::timeout(
+                    std::time::Duration::from_secs(7),
+                    fixture.app.command("queue:work --max-jobs=1 --stop-when-empty"),
+                )
+                .await;
+                let hooks = fixture.app.resolve::<Calls>().await.0.load(Ordering::SeqCst);
+                let fresh = FinalizationProbe.dispatch().await;
+                Ok::<_, laravel::Error>((completion, hooks, fresh))
+            }
             .await;
-            let hooks = fixture.app.resolve::<Calls>().await.0.load(Ordering::SeqCst);
-            let fresh = FinalizationProbe.dispatch().await;
-            drop(held);
-            Ok::<_, laravel::Error>((completion, hooks, fresh))
+            checked(run, held.rollback().await)
         })
         .await;
     let (completion, hooks, fresh) = checked(result, fixture.cleanup().await)?;

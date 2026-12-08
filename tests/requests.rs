@@ -1,6 +1,7 @@
 use laravel::axum::body::Body;
 use laravel::http::Request;
 use laravel::validation::Validate;
+use rstest::rstest;
 use serde::Deserialize;
 
 fn request(uri: &str, headers: &[(&str, &str)]) -> Request {
@@ -176,7 +177,7 @@ async fn json_values_keep_the_submitted_number_spelling() {
         assert_eq!(request.parse::<Payload>().unwrap().value.get(), text);
     }
 
-    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON.
+    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON...
     let spoof = json(r#"{"value":{"$serde_json::private::RawValue":"not valid json"}}"#.to_owned()).await;
     assert_eq!(
         spoof.parse::<Payload>().unwrap().value.get(),
@@ -212,6 +213,17 @@ fn the_host_and_scheme_are_known() {
 
     assert_eq!(request.host(), "shop.example.com");
     assert!(!request.is_secure());
+}
+
+#[rstest]
+#[case::ascii("/admin/users", "admin/*", true)]
+#[case::accented("/caf%C3%A9/menu", "café/*", true)]
+#[case::arabic("/%D9%85%D9%82%D8%A7%D9%84%D8%A7%D8%AA/5", "مقالات/*", true)]
+#[case::space("/my%20files/report", "my files/*", true)]
+#[case::already_encoded("/caf%C3%A9/menu", "caf%C3%A9/*", true)]
+#[case::other_text("/cafe/menu", "café/*", false)]
+fn paths_resemble_patterns_written_as_readable_text(#[case] path: &str, #[case] pattern: &str, #[case] expected: bool) {
+    assert_eq!(request(path, &[]).resembles(pattern), expected);
 }
 
 #[test]

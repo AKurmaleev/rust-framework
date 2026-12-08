@@ -329,17 +329,17 @@ impl fmt::Display for JobTimedOut {
 pub trait JobResult: sealed::Result {
     /// Convert the method's return value into a `Result`.
     #[doc(hidden)]
-    fn into_result(self) -> Result<()>;
+    fn __into_result(self) -> Result<()>;
 }
 
 impl JobResult for () {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         Ok(())
     }
 }
 
 impl JobResult for Result<()> {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         self
     }
 }
@@ -359,7 +359,7 @@ type Failed = for<'a> fn(u32, Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Re
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    pub(crate) type_name: fn() -> &'static str,
+    type_name: fn() -> &'static str,
     options: fn() -> JobOptions,
     unique: bool,
     run: Run,
@@ -378,13 +378,10 @@ impl __Registration {
             failed: failed::<J>,
         }
     }
-}
 
-impl __Registration {
     pub(crate) const fn requires_unique(&self) -> bool {
         self.unique
     }
-
     pub(crate) fn find(name: &str) -> Result<&'static Self> {
         registry().get(name).copied().ok_or_else(|| {
             crate::error::fail(format!(

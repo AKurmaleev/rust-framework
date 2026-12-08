@@ -50,6 +50,8 @@ use crate::context::Internals as _;
 pub use self::attempt::Attempt;
 pub use self::batch::{Batch, BatchId, IntoBatchJob, IntoBatchJobs, PendingBatch, cancel_batch, find_batch};
 #[doc(hidden)]
+pub use self::batch::{BatchIdInternals, BatchInternals};
+#[doc(hidden)]
 pub use self::callback::__CallbackRegistration;
 pub use self::callback::{Callback, Catch, ChainCatch, Finally, Then};
 #[doc(hidden)]
@@ -63,10 +65,13 @@ pub use self::delivery::Placement;
 pub use self::dispatch::dispatch_borrowed;
 pub use self::dispatch::{PendingBulk, PendingDispatch};
 pub use self::driver::{
-    ConnectionDefinition, Driver, Drivers, Failed, HEARTBEAT, LEASE, QueueSizes, Reservation, ReservedJob,
+    ConnectionDefinition, Driver, Drivers, DriversInternals, Failed, HEARTBEAT, LEASE, QueueSizes, Reservation,
+    ReservedJob,
 };
 #[doc(hidden)]
 pub use self::driver::{ErasedDriver, ErasedJob, Factories};
+#[doc(hidden)]
+pub use self::fake::JobListInternals;
 pub use self::fake::{CallbackList, JobList, JobTypes, Pushed, PushedBatch, QueueFake, fake};
 #[doc(hidden)]
 pub use self::job::__Registration;
@@ -87,11 +92,9 @@ pub use self::queueable::{restore_error, store as store_queueable};
 pub mod __queueable {
     #[cfg(feature = "database")]
     pub(crate) use super::queueable::Group;
-    #[doc(hidden)]
-    pub use super::queueable::serde_queueable;
     pub use super::queueable::{
         __assemble, __default, __default_with, __restore, __undecodable, Collect, DefaultKind, DefaultWith, Field,
-        Fields, Map, ModelField, ModelKind, ModelRows, Pending, SerdeField, SerdeKind, Value,
+        Fields, Map, ModelField, ModelKind, ModelRows, Pending, SerdeField, SerdeKind, Value, serde_queueable,
     };
 }
 
@@ -614,7 +617,10 @@ impl QueueManager {
 async fn built_in(services: Container, definition: ConnectionDefinition) -> Result<Arc<dyn ErasedDriver>> {
     match definition.config() {
         #[cfg(feature = "database")]
-        ConnectionConfig::Database(config) => Ok(Arc::new(database::Jobs::new(database::manager(&services)?, config))),
+        ConnectionConfig::Database(config) => Ok(Arc::new(driver::BuiltIn(database::Jobs::new(
+            database::manager(&services)?,
+            config,
+        )))),
         #[cfg(not(feature = "database"))]
         ConnectionConfig::Database(_) => Err(crate::error::fail(
             "the database queue needs a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`",
@@ -624,14 +630,16 @@ async fn built_in(services: Container, definition: ConnectionDefinition) -> Resu
             let redis = services
                 .built::<crate::redis::RedisManager>()
                 .ok_or_else(|| crate::error::fail("the Redis queue needs the Redis manager"))?;
-            Ok(Arc::new(redis::RedisDriver::new(redis, config)))
+            Ok(Arc::new(driver::BuiltIn(redis::RedisDriver::new(redis, config))))
         }
         #[cfg(not(feature = "redis"))]
         ConnectionConfig::Redis(_) => Err(crate::error::fail("the `redis` queue driver needs the `redis` feature")),
         #[cfg(feature = "sqs")]
-        ConnectionConfig::Sqs(config) => Ok(Arc::new(sqs::SqsDriver(Arc::new(sqs::Sqs::connect(config).await)))),
+        ConnectionConfig::Sqs(config) => Ok(Arc::new(driver::BuiltIn(sqs::SqsDriver(Arc::new(
+            sqs::Sqs::connect(config).await,
+        ))))),
         #[cfg(feature = "sqs")]
-        ConnectionConfig::Cloud(config) => Ok(Arc::new(cloud::CloudDriver::connect(config).await?)),
+        ConnectionConfig::Cloud(config) => Ok(Arc::new(driver::BuiltIn(cloud::CloudDriver::connect(config).await?))),
         #[cfg(not(feature = "sqs"))]
         ConnectionConfig::Sqs(_) | ConnectionConfig::Cloud(_) => Err(crate::error::fail(format!(
             "the `{}` queue driver needs the `sqs` feature",
