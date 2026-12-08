@@ -1343,6 +1343,43 @@ async fn postgres_types_nullable_primitives_and_decimals_without_retry() -> lara
     Ok(())
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_refuses_to_read_binary_types_as_strings() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS hstore")
+        .statement()
+        .await?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS citext")
+        .statement()
+        .await?;
+
+    // Each value's binary format is valid UTF-8, so its raw bytes would read as a String.
+    for (sql, type_name) in [
+        ("SELECT '127.0.0.1'::inet", "inet"),
+        ("SELECT ARRAY[1, 2]", "_int4"),
+        ("SELECT 'a=>b'::hstore", "hstore"),
+    ] {
+        let error = connection.query(sql).scalar::<String>().await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "Rust type `String` is not compatible with PostgreSQL type `{type_name}`"
+            )),
+            "{sql}: {error}"
+        );
+    }
+    let citext = connection.query("SELECT 'Taylor'::citext").scalar::<String>().await?;
+    assert_eq!(citext.as_deref(), Some("Taylor"));
+
+    connection.close().await;
+    Ok(())
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
