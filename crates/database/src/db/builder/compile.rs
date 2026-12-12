@@ -458,20 +458,6 @@ impl Compiler<'_> {
     }
 
     fn is_null(&mut self, expr: &Expr, negated: bool) -> Result<()> {
-        if let (Driver::MySql | Driver::MariaDb, ExprKind::Json(_)) = (self.driver, &expr.0) {
-            let (missing, connective, json_null) = if negated {
-                ("is not null", "and", "<>")
-            } else {
-                ("is null", "or", "=")
-            };
-            self.sql.push_str("(json_extract(");
-            self.json_document_and_path(expr)?;
-            let _ = write!(self.sql, ") {missing} {connective} json_type(json_extract(");
-            self.json_document_and_path(expr)?;
-            // Comparing JSON types distinguishes null from the string "null" and keeps both collations the same...
-            let _ = write!(self.sql, ")) {json_null} json_type('null'))");
-            return Ok(());
-        }
         self.expr(expr)?;
         self.sql.push_str(if negated { " is not null" } else { " is null" });
 
@@ -802,30 +788,41 @@ impl Compiler<'_> {
 
     /// Read the value at a JSON path as text, or as `jsonb` on PostgreSQL when `jsonb` is set.
     fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
-        let (column, json) = (&path.column, path.keys.as_slice());
         match self.driver {
+            // `->` reads a JSON null as the `jsonb` value `null`, which compares like any other value,
+            // so `nullif` reads it as NULL, as `->>` does.
+            Driver::Postgres if jsonb => {
+                self.sql.push_str("nullif(");
+                self.column_name(&path.column);
+                self.sql.push_str("::jsonb");
+                self.json_arrows(&path.keys, false)?;
+                self.sql.push_str(", 'null'::jsonb)");
+            }
             Driver::Postgres => {
-                self.column_name(column);
-                if jsonb {
-                    self.sql.push_str("::jsonb");
-                }
-                self.json_arrows(json, !jsonb)?;
+                self.column_name(&path.column);
+                self.json_arrows(&path.keys, true)?;
             }
+            // `json_unquote` reads a JSON null as the text "null". Comparing JSON types works under any collation.
             Driver::MySql | Driver::MariaDb => {
-                self.sql.push_str("json_unquote(json_extract(");
-                self.column_name(column);
-                self.sql.push_str(", ");
-                self.json_path(json)?;
-                self.sql.push_str("))");
+                self.sql.push_str("case when json_type(");
+                self.json_extract(path)?;
+                self.sql.push_str(") <> json_type('null') then json_unquote(");
+                self.json_extract(path)?;
+                self.sql.push_str(") end");
             }
-            Driver::Sqlite => {
-                self.sql.push_str("json_extract(");
-                self.column_name(column);
-                self.sql.push_str(", ");
-                self.json_path(json)?;
-                self.sql.push(')');
-            }
+            Driver::Sqlite => self.json_extract(path)?,
         }
+
+        Ok(())
+    }
+
+    /// MySQL's and SQLite's `json_extract(<column>, '<path>')`.
+    fn json_extract(&mut self, path: &JsonPath) -> Result<()> {
+        self.sql.push_str("json_extract(");
+        self.column_name(&path.column);
+        self.sql.push_str(", ");
+        self.json_path(&path.keys)?;
+        self.sql.push(')');
 
         Ok(())
     }
@@ -1162,12 +1159,23 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Writes `writes` into the JSON column `name`. A column that holds NULL starts from an empty
+    /// document, an array when the first path starts with an index, because the database's JSON
+    /// functions return NULL for a NULL document.
     fn json_write(&mut self, name: &str, writes: &[(&[JsonKey], &Expr)]) -> Result<()> {
+        let array = writes
+            .first()
+            .is_some_and(|(json, _)| matches!(json.first(), Some(JsonKey::Index(_))));
         match self.driver {
             Driver::Postgres => {
                 self.sql.push_str(&"jsonb_set(".repeat(writes.len()));
+                self.sql.push_str("coalesce(");
                 self.identifier(name);
-                self.sql.push_str("::jsonb");
+                self.sql.push_str(if array {
+                    "::jsonb, '[]'::jsonb)"
+                } else {
+                    "::jsonb, '{}'::jsonb)"
+                });
                 for (json, value) in writes {
                     self.sql.push_str(", '{");
                     for (index, key) in json.iter().enumerate() {
@@ -1194,8 +1202,14 @@ impl Compiler<'_> {
                 }
             }
             Driver::MySql | Driver::MariaDb | Driver::Sqlite => {
-                self.sql.push_str("json_set(");
+                self.sql.push_str("json_set(coalesce(");
                 self.identifier(name);
+                self.sql.push_str(match (self.driver, array) {
+                    (Driver::Sqlite, false) => ", '{}')",
+                    (Driver::Sqlite, true) => ", '[]')",
+                    (_, false) => ", json_object())",
+                    (_, true) => ", json_array())",
+                });
                 for (json, value) in writes {
                     self.sql.push_str(", ");
                     self.json_path(json)?;
