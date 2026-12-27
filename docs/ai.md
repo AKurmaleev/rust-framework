@@ -871,7 +871,7 @@ pub async fn chat(message: String) -> Stream<String> {
 }
 ```
 
-By default, Laravel emits named SSE events (`stream_start`, `text_delta`, `tool_call`, `tool_result`, `step_finish`, `finished`) with JSON payloads:
+By default, Laravel emits named SSE events (`stream_start`, `text_delta`, `tool_call`, `tool_result`, `step_finish`, `stream_end`) with JSON payloads:
 
 ```text
 event: stream_start
@@ -883,7 +883,7 @@ data: {"type":"text_delta","id":"text-0","delta":"Hello"}
 event: text_delta
 data: {"type":"text_delta","id":"text-0","delta":", world!"}
 
-event: finished
+event: stream_end
 data: {"type":"finished","output":"Hello, world!","usage":{"input_tokens":18,"output_tokens":4}}
 ```
 
@@ -990,7 +990,7 @@ let response = ai::prompt("Generate the quarterly summary.")
     .await?;
 ```
 
-Each stream event is published immediately to the channel under its event name (such as `text_delta` and `finished`), and `broadcast` resolves to the final `Response<T>` once generation completes.
+Each stream event is published immediately to the channel under its event name (such as `text_delta` and `stream_end`), and `broadcast` resolves to the final `Response<T>` once generation completes.
 
 <a name="conversations"></a>
 ## Storing conversations
