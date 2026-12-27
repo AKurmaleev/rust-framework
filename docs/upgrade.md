@@ -28,6 +28,11 @@ When upgrading across multiple versions, apply each version section between your
 - **Null search filters.** Typesense can't filter by `null`, so those searches now return an error. Index a boolean field, such as `has_author`, and filter by it instead. Meilisearch still supports `is_null` and `is_not_null`, but returns an error when you compare a range or a list with `null`.
 - **Workflow recovery.** `workflow:recover` now waits until a run is 15 minutes overdue before it queues the run again, so it doesn't repeat jobs that are still in a busy queue. If you run the command by hand after you clear a queue, run it again after 15 minutes.
 - **SQS region.** If your environment already sets `SQS_REGION`, the `sqs` connection now uses it instead of `AWS_DEFAULT_REGION`.
+- **Agent skills.** New applications now come with updated agent skills. The authentication skill covers two-factor authentication, personal access tokens, and password confirmation. Upgrading the framework doesn't change the skills in your repository, so ask your coding agent to update them:
+
+    ```text
+    Update the skills in .agents/skills to match https://github.com/laravel/rust/tree/v0.7.0/.agents/skills. Keep any changes and skills we added ourselves, and add any new skills to the Skills section of AGENTS.md.
+    ```
 
 ---
 
