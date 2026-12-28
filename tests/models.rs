@@ -3278,6 +3278,69 @@ async fn ulid_model_keys_generate_store_and_serialize_in_lowercase() -> laravel:
     .await
 }
 
+#[test]
+fn refresh_in_nested_transactions_fits_on_a_2mib_stack() {
+    #[model]
+    pub struct Order {
+        pub id: u64,
+        pub buyer_id: u64,
+        pub seller_id: u64,
+        pub product_id: u64,
+        pub price: i64,
+        pub shipping: i64,
+        pub discount: Option<i64>,
+        pub quantity: i32,
+        pub paid_at: Option<Timestamp>,
+        pub shipped_at: Option<Timestamp>,
+        pub created_at: Option<Timestamp>,
+        pub updated_at: Option<Timestamp>,
+    }
+
+    async fn reload() -> laravel::Result<()> {
+        db::transaction(async |_| {
+            let mut order = Order::find_or_fail(1).await?;
+            order.refresh().await
+        })
+        .await
+    }
+
+    async fn nested() -> laravel::Result<()> {
+        db::transaction(async |_| db::transaction(async |_| reload().await).await).await
+    }
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = app();
+
+                    app.scope(async || {
+                        db::query!(
+                            "CREATE TABLE orders (id INTEGER PRIMARY KEY, buyer_id INTEGER, seller_id INTEGER, \
+                             product_id INTEGER, price INTEGER, shipping INTEGER, discount INTEGER, quantity INTEGER, \
+                             paid_at TEXT, shipped_at TEXT, created_at TEXT, updated_at TEXT)"
+                        )
+                        .statement()
+                        .await?;
+                        db::query!("INSERT INTO orders VALUES (1, 1, 2, 3, 10, 5, NULL, 1, NULL, NULL, NULL, NULL)")
+                            .statement()
+                            .await?;
+
+                        nested().await
+                    })
+                    .await
+                    .unwrap();
+                });
+        })
+        .unwrap()
+        .join()
+        .expect("refreshing a model shouldn't overflow a 2 MiB stack");
+}
+
 mod resource_users {
     pub mod blog_posts {
         use super::super::{BlogPost, User};
