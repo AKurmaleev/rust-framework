@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::Config;
 use crate::config::cloud::ErrorMonitoring;
-use crate::context::{Context, Internals as _, RequestState};
+use crate::context::{Context, Internals as _, RequestPayload, RequestState};
 use crate::error::{Error, Frame};
 use crate::foundation::cloud::Socket;
 
@@ -183,6 +183,10 @@ impl CloudReporter {
                 "domain": route.domain,
                 "action": route.handler,
             });
+        }
+        if let Some(RequestPayload { input, files }) = request.reported_payload() {
+            context["payload"] = input;
+            context["files"] = files;
         }
 
         context

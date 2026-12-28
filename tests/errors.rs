@@ -8,10 +8,11 @@ use laravel::config::{Config, Env};
 use laravel::console::clap;
 use laravel::errors::Errors;
 use laravel::foundation::{ApplicationBuilder, ServiceProvider};
-use laravel::http::{File, Request, StatusCode, header};
+use laravel::http::client::Attachment;
+use laravel::http::{File, Json, Request, StatusCode, header};
 use laravel::routing::{Params, Router};
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
-use laravel::validation::InvalidInput;
+use laravel::validation::{InvalidInput, Valid};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -1700,6 +1701,250 @@ async fn errors_laravel_reports_by_itself_reach_laravel_cloud_as_unhandled() {
         "{event:#}"
     );
     assert_eq!(event["handled"], false, "{event:#}");
+}
+
+#[derive(Deserialize, laravel::validation::Validate)]
+#[validate(anyone)]
+struct Payout {
+    pin: laravel::hash::Password,
+}
+
+#[derive(Deserialize, laravel::validation::Validate)]
+struct Transfer {
+    pin: Option<laravel::hash::Password>,
+}
+
+fn payout_failed() -> laravel::Result<()> {
+    Err(std::io::Error::other("payout failed").into())
+}
+
+#[laravel::http::middleware]
+async fn requires_ledger(_request: Request, _next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
+    Err(std::io::Error::other("the ledger is offline").into())
+}
+
+#[laravel::http::middleware]
+async fn mask_note(mut request: Request, next: laravel::http::Next) -> laravel::http::Response {
+    request.transform_input(|input| {
+        input.insert("note".to_owned(), "masked".into());
+    });
+    next.run(request).await
+}
+
+fn payout_app(settings: &str) -> (Application, Arc<Mutex<Vec<String>>>) {
+    async fn json(_: Json<serde_json::Value>) -> laravel::Result<()> {
+        payout_failed()
+    }
+    async fn request(_: Request) -> laravel::Result<()> {
+        payout_failed()
+    }
+    async fn valid(_: Valid<Payout>) -> laravel::Result<()> {
+        payout_failed()
+    }
+    async fn transfers(_: Json<Vec<Transfer>>) -> laravel::Result<()> {
+        payout_failed()
+    }
+    async fn unread() -> laravel::Result<()> {
+        payout_failed()
+    }
+
+    let (app, lines) = monitored(settings);
+    let app = app
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.post("/json", json);
+                route.post("/request", request);
+                route.post("/valid", valid);
+                route.post("/unread", unread);
+                route.post("/refused", request).middleware(requires_ledger);
+                route.post("/transfers", transfers);
+                route.post("/masked/unused", request).middleware(mask_note);
+                route.post("/masked/used", json).middleware(mask_note);
+            });
+        })
+        .create();
+
+    (app, lines)
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_the_redacted_input_that_a_failed_handler_consumed() {
+    let (app, lines) = payout_app(
+        r#"{"capture_request_payload":true,"redact_request_payload_fields":["password","number","cards","active"]}"#,
+    );
+
+    app.post("/json")
+        .json(json!({
+            "name": "  Taylor ",
+            "password": "secret",
+            "account": { "number": 12345, "bank": "acme", "password": null },
+            "cards": ["4242", { "cvc": "123" }],
+            "active": false,
+            "total": 12.5,
+        }))
+        .await
+        .assert_internal_server_error();
+    app.post("/json")
+        .json(json!([{ "id": 1, "password": "secret" }]))
+        .await
+        .assert_internal_server_error();
+    app.post("/request")
+        .form([
+            ("name", "Taylor"),
+            ("user[password]", "x"),
+            ("tags[]", "a"),
+            ("tags[]", "b"),
+        ])
+        .await
+        .assert_internal_server_error();
+    app.post("/valid")
+        .form([("pin", "1234"), ("password", "secret"), ("note", "rent")])
+        .await
+        .assert_internal_server_error();
+
+    let events = received(&lines, 4);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| &event["execution_context"]["payload"])
+            .collect::<Vec<_>>(),
+        [
+            &json!({
+                "name": "Taylor",
+                "password": "[6 bytes redacted]",
+                "account": { "number": "[5 bytes redacted]", "bank": "acme", "password": null },
+                "cards": ["[4 bytes redacted]", { "cvc": "[3 bytes redacted]" }],
+                "active": "[1 byte redacted]",
+                "total": 12.5,
+            }),
+            &json!([{ "id": 1, "password": "[6 bytes redacted]" }]),
+            &json!({ "name": "Taylor", "user": { "password": "[1 byte redacted]" }, "tags": ["a", "b"] }),
+            // No setting names `pin`, but its type is `Password`...
+            &json!({ "pin": "[4 bytes redacted]", "password": "[6 bytes redacted]", "note": "rent" }),
+        ]
+    );
+    assert_eq!(events[0]["execution_context"]["files"], json!({}));
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_the_details_of_uploaded_files_without_their_contents() {
+    let (app, lines) = payout_app(r#"{"capture_request_payload":true}"#);
+
+    app.post("/request")
+        .form([("_token", "csrf"), ("note", "May")])
+        .attach(
+            "receipts[]",
+            Attachment::from_data(b"\x89PNG\r\n\x1a\n".to_vec(), "scan.png").mime("text/plain"),
+        )
+        .attach(
+            "receipts[]",
+            Attachment::from_data(b"id,total".to_vec(), "may.csv").mime("text/csv"),
+        )
+        .await
+        .assert_internal_server_error();
+
+    let request = &received(&lines, 1)[0]["execution_context"];
+    assert_eq!(
+        request["payload"],
+        json!({ "_token": "[4 bytes redacted]", "note": "May" })
+    );
+    assert_eq!(
+        request["files"],
+        json!({
+            "receipts": [
+                { "originalName": "scan.png", "mimeType": "image/png", "size": 8 },
+                { "originalName": "may.csv", "mimeType": "text/csv", "size": 8 },
+            ],
+        })
+    );
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_no_payload_while_capture_is_off_or_the_body_is_unread() {
+    let (off, off_lines) = payout_app("{}");
+    let (on, on_lines) = payout_app(r#"{"capture_request_payload":true}"#);
+    let body = json!({ "name": "Taylor" });
+
+    off.post("/json").json(&body).await.assert_internal_server_error();
+    on.post("/unread").json(&body).await.assert_internal_server_error();
+    on.post("/refused").json(&body).await.assert_internal_server_error();
+
+    for event in received(&off_lines, 1).iter().chain(&received(&on_lines, 2)) {
+        let request = event["execution_context"].as_object().unwrap();
+        assert_eq!(request["method"], "POST");
+        assert!(!request.contains_key("payload"), "{event:#}");
+        assert!(!request.contains_key("files"), "{event:#}");
+    }
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_a_form_that_the_handler_never_read() {
+    let (app, lines) = payout_app(r#"{"capture_request_payload":true}"#);
+
+    app.post("/unread")
+        .form([("note", "rent"), ("password", "secret")])
+        .await
+        .assert_internal_server_error();
+
+    assert_eq!(
+        received(&lines, 1)[0]["execution_context"]["payload"],
+        json!({ "note": "rent", "password": "[6 bytes redacted]" })
+    );
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_no_payload_without_field_names_to_redact_by() {
+    let (app, lines) = payout_app(r#"{"capture_request_payload":true}"#);
+
+    app.post("/json")
+        .json(json!("1234"))
+        .await
+        .assert_internal_server_error();
+    for body in [r#" {"password":"secret"}"#, r#"[{"password":"secret"}]"#, r#""secret""#] {
+        app.post("/request")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .await
+            .assert_internal_server_error();
+    }
+
+    for event in received(&lines, 4) {
+        assert_eq!(event["execution_context"].get("payload"), None, "{event:#}");
+    }
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_a_large_payload_without_what_goes_over_the_limit() {
+    let (app, lines) = payout_app(r#"{"capture_request_payload":true}"#);
+
+    app.post("/transfers")
+        .json(json!([{ "note": "x".repeat(300_000) }, { "note": "rent", "pin": "1234" }]))
+        .await
+        .assert_internal_server_error();
+
+    assert_eq!(
+        received(&lines, 1)[0]["execution_context"]["payload"],
+        json!([{ "note": "rent", "pin": "[4 bytes redacted]" }])
+    );
+}
+
+#[tokio::test]
+async fn reporting_an_error_doesnt_run_input_transforms() {
+    let (app, lines) = payout_app(r#"{"capture_request_payload":true}"#);
+    let body = json!({ "note": " rent " });
+
+    app.post("/masked/unused")
+        .json(&body)
+        .await
+        .assert_internal_server_error();
+    app.post("/masked/used")
+        .json(&body)
+        .await
+        .assert_internal_server_error();
+
+    let events = received(&lines, 2);
+    assert_eq!(events[0]["execution_context"]["payload"], json!({ "note": "rent" }));
+    assert_eq!(events[1]["execution_context"]["payload"], json!({ "note": "masked" }));
 }
 
 #[derive(clap::Parser)]
