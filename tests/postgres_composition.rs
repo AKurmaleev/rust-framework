@@ -208,6 +208,11 @@ async fn grouped_count_respects_having_and_page_without_mutating_the_original() 
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable loopback database"]
 async fn unguarded_array_length_reports_sqlstate_and_allows_the_next_query() -> laravel::Result<()> {
     with_postgres(|connection| async move {
+        let backend_pid_before = connection
+            .query("SELECT pg_backend_pid()")
+            .scalar::<i32>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("expected a PostgreSQL backend PID"))?;
         let error = connection
             .table("composition_documents")
             .filter(col("id").eq(1_i64))
@@ -219,6 +224,15 @@ async fn unguarded_array_length_reports_sqlstate_and_allows_the_next_query() -> 
         };
         assert_eq!(server.code.as_deref(), Some("22023"));
         assert_eq!(connection.table("composition_documents").count().await?, 8);
+        let backend_pid_after = connection
+            .query("SELECT pg_backend_pid()")
+            .scalar::<i32>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("expected a PostgreSQL backend PID"))?;
+        assert_eq!(
+            backend_pid_after, backend_pid_before,
+            "SQLSTATE recovery must retain the same backend session"
+        );
         Ok(())
     })
     .await
